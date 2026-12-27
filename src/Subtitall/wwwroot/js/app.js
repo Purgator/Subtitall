@@ -234,6 +234,7 @@ function connectEvents() {
         const job = state.reencode.jobs[data.itemId];
         if (job) Object.assign(job, data);
         renderTopbar();
+        renderReencodeSummary();
         renderReencodeRow(data.itemId);
         break;
       }
@@ -2026,11 +2027,14 @@ function reStatusHtml(item) {
   switch (job.state) {
     case "queued":
       return `<span class="hint-text">Waiting…</span> <button class="icon-btn" data-re="cancel" data-id="${item.id}" title="Remove from the queue">&#10005;</button>`;
-    case "encoding":
+    case "encoding": {
+      const percent = Math.floor(job.percent || 0);
+      const eta = job.etaSeconds != null ? formatDuration(job.etaSeconds) : "";
       return `
-        <div class="re-progress"><div style="width:${job.percent}%"></div></div>
-        <span class="re-progress-text">${Math.floor(job.percent)}%${job.etaSeconds != null ? ` · ${formatDuration(job.etaSeconds)}` : ""}</span>
+        <div class="re-progress ${percent ? "" : "indeterminate"}" role="progressbar" aria-label="Encoding ${esc(item.fileName)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}" aria-valuetext="${percent}% complete${eta ? `, ${esc(eta)}` : ""}"><div style="width:${job.percent}%"></div></div>
+        <span class="re-progress-text">${percent}%${eta ? ` · ${eta}` : ""}</span>
         <button class="icon-btn" data-re="cancel" data-id="${item.id}" title="Stop — the original stays as it is">&#10005;</button>`;
+    }
     case "checking":
       return `<span class="hint-text"><span class="spin"></span> Checking the quality…</span>`;
     case "failed":
@@ -2154,6 +2158,45 @@ function reTotalsHtml() {
     </div>`;
 }
 
+function reQueueSummaryContent() {
+  const jobs = Object.values(state.reencode.jobs);
+  const current = jobs.find((job) => job.state === "encoding" || job.state === "checking");
+  const queued = jobs.filter((job) => job.state === "queued");
+  const itemName = current ? state.items.find((item) => item.id === current.itemId)?.fileName || "your file" : "";
+  const checking = current?.state === "checking";
+  const percent = checking ? 100 : Math.min(100, Math.max(0, Number(current?.percent) || 0));
+  const shownPercent = Math.floor(percent);
+  const durationKnown = current && (state.reencode.files?.[current.itemId]?.info?.durationSeconds || 0) > 0;
+  const eta = current?.etaSeconds != null ? formatDuration(current.etaSeconds)
+    : checking ? "Encoding complete · checking quality…"
+      : current ? durationKnown ? "Estimating time remaining…" : "Time estimate unavailable for this file"
+        : "";
+  const title = checking ? `Checking quality for ${itemName}`
+    : current ? `Encoding ${itemName}`
+      : `Preparing ${queued.length} file${queued.length === 1 ? "" : "s"} to encode`;
+  const queue = queued.length
+    ? `${queued.length} file${queued.length === 1 ? "" : "s"} waiting in the queue`
+    : "No other files waiting";
+  const loading = !checking && (!current || percent === 0);
+  const progressLabel = checking ? `${itemName} encoding complete; quality check in progress`
+    : current ? `${itemName} encoding progress`
+      : `${queued.length} files waiting to begin`;
+  const valueAttributes = loading
+    ? `aria-valuetext="${esc(checking ? "Encoding complete" : current ? "Waiting for ffmpeg progress" : "Waiting to start")}"`
+    : `aria-valuemin="0" aria-valuemax="100" aria-valuenow="${shownPercent}" aria-valuetext="${shownPercent}% complete${eta ? `, ${esc(eta)}` : ""}"`;
+  const barPercent = checking ? 100 : shownPercent;
+  return `
+    <div class="re-queue-heading"><b>${esc(title)}</b><span>${esc(queue)}</span></div>
+    <div class="re-progress big ${loading ? "indeterminate" : ""}" role="progressbar" aria-label="${esc(progressLabel)}" ${valueAttributes}><div style="width:${barPercent}%"></div></div>
+    <div class="re-queue-details"><span>${checking ? "100% · Encoding complete" : current ? `${shownPercent}% complete` : "Waiting for the first file"}</span>${eta ? `<span>${esc(eta)}</span>` : ""}</div>`;
+}
+
+// Update the stable summary node on progress events without rebuilding the view under the user's cursor.
+function renderReencodeSummary() {
+  const summary = document.getElementById("re-queue-summary");
+  if (summary) summary.innerHTML = reQueueSummaryContent();
+}
+
 function renderReencodeView(main) {
   const r = state.reencode;
   if (!r.ffmpeg) {
@@ -2175,7 +2218,8 @@ function renderReencodeView(main) {
     return;
   }
 
-  main.innerHTML = `${reOptionsHtml()}${reTotalsHtml()}${mediaGroups().map(reGroupHtml).join("")}`;
+  const activeJobs = Object.values(r.jobs).some((job) => ["queued", "encoding", "checking"].includes(job.state));
+  main.innerHTML = `${reOptionsHtml()}${activeJobs ? `<div id="re-queue-summary" class="re-banner re-queue-summary" role="region" aria-label="Re-encode queue progress">${reQueueSummaryContent()}</div>` : ""}${reTotalsHtml()}${mediaGroups().map(reGroupHtml).join("")}`;
 
   const change = (id, key, convert = (v) => v) => {
     const el = main.querySelector(id);
@@ -2238,8 +2282,39 @@ async function reRevert(ids) {
 
 async function reStart(ids, quality) {
   if (!ids.length) return;
+  if (!(await confirmReencodeDiskSpace(ids, "Before re-encoding"))) return;
   const { queued } = await post("/api/reencode/start", { itemIds: ids, quality: quality || null });
   if (queued) toast(`${queued} file${queued === 1 ? "" : "s"} queued — you can keep using the app`, "ok");
+}
+
+async function confirmReencodeDiskSpace(ids, title) {
+  let budgets;
+  try {
+    budgets = await post("/api/reencode/preflight", { itemIds: ids });
+  } catch (err) {
+    toast(`Could not check destination disk space: ${err.message}`, "err");
+    return false;
+  }
+  if (!budgets.length) {
+    toast("No selected files are available to re-encode", "err");
+    return false;
+  }
+  const lines = budgets.map((budget) => {
+    const knownSize = formatSize(budget.requiredBytes) || "no source size available";
+    const requiredSize = `${budget.hasUnknownFileSizes ? "at least " : ""}${knownSize}`;
+    const freeSize = formatSize(budget.availableBytes) || "0 B";
+    if (budget.isInsufficient)
+      return `${budget.volume}: INSUFFICIENT — ${freeSize} free; at least ${formatSize(budget.requiredBytes) || "an unknown amount"} estimated (${formatSize(budget.requiredBytes - budget.availableBytes)} short)`;
+    if (budget.availableBytes == null)
+      return `${budget.volume}: free space could not be determined; ${requiredSize} estimated`;
+    if (budget.hasUnknownFileSizes)
+      return `${budget.volume}: ${freeSize} free; ${requiredSize} estimated, but one or more source sizes could not be read`;
+    return `${budget.volume}: ${freeSize} free; ${requiredSize} estimated from original sizes`;
+  });
+  const trialNote = title.includes("trial")
+    ? "This estimate covers the full selected encode that follows; the short trial excerpts use temporary files.\n\n"
+    : "";
+  return confirm(`${title} — disk-space check\n\n${lines.join("\n")}\n\n${trialNote}This is a rough estimate based on original file sizes, not a reservation or guarantee; encoded files can be larger and free space can change. Each completed copy stays beside its original until you keep or undo it. Continue?`);
 }
 
 async function reencodeAction(action, data) {
@@ -2316,9 +2391,10 @@ function positionButtonsHtml(positions, current) {
 async function openTrialModal(groupKey, itemIds) {
   if (!itemIds.length) return;
   const r = state.reencode;
-  reencodeModal = { kind: "trial", groupKey, itemIds, level: state.reencode.tested[groupKey] || reSettings().quality, pos: 0 };
   // A finished trial of the same file is shown again instead of being redone.
   const reuse = r.trial && r.trial.itemId === itemIds[0] && r.trial.state !== "failed" && r.trial.codec === reSettings().codec;
+  if (!reuse && !(await confirmReencodeDiskSpace(itemIds, "Before the trial"))) return;
+  reencodeModal = { kind: "trial", groupKey, itemIds, level: state.reencode.tested[groupKey] || reSettings().quality, pos: 0 };
   if (!reuse) {
     r.trial = { itemId: itemIds[0], fileName: state.items.find((i) => i.id === itemIds[0])?.fileName || "", state: "running", percent: 0, step: "Starting…", levels: [], positions: [] };
     renderReencodeModal();

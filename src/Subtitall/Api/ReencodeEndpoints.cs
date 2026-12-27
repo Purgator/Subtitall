@@ -45,6 +45,9 @@ public static class ReencodeEndpoints
             catch (InvalidOperationException ex) { return Results.Conflict(new { message = ex.Message }); }
         });
 
+        api.MapPost("/preflight", (ItemsRequest request, ReencodeService reencode) =>
+            Results.Ok(reencode.Preflight(request.ItemIds ?? [])));
+
         api.MapPost("/start", (StartRequest request, ReencodeService reencode) =>
             Results.Ok(new { queued = reencode.Start(request.ItemIds ?? [], request.Quality) }));
 

@@ -258,6 +258,61 @@ public class ReencodeTests
         Assert.Equal(0, EncodePlanner.GainPercent(0, 10));
     }
 
+    [Fact]
+    public void Disk_budget_sums_files_on_the_same_volume()
+    {
+        var estimates = DiskBudgetPlanner.Estimate(
+            [new DiskBudgetInput("C:\\", 100), new DiskBudgetInput("c:\\", 200)], _ => 500);
+
+        var estimate = Assert.Single(estimates);
+        Assert.Equal(300, estimate.RequiredBytes);
+        Assert.Equal(500, estimate.AvailableBytes);
+        Assert.True(estimate.IsEnough);
+        Assert.False(estimate.IsInsufficient);
+    }
+
+    [Fact]
+    public void Disk_budget_keeps_different_volumes_separate()
+    {
+        var estimates = DiskBudgetPlanner.Estimate(
+            [new DiskBudgetInput("C:\\", 100), new DiskBudgetInput("D:\\", 300)], volume => volume == "C:\\" ? 200 : 250);
+
+        Assert.Collection(estimates,
+            c => { Assert.Equal("C:\\", c.Volume); Assert.True(c.IsEnough); },
+            d => { Assert.Equal("D:\\", d.Volume); Assert.True(d.IsInsufficient); });
+    }
+
+    [Fact]
+    public void Disk_budget_does_not_claim_enough_space_when_capacity_or_file_size_is_unknown()
+    {
+        var estimates = DiskBudgetPlanner.Estimate(
+            [new DiskBudgetInput("C:\\", 100), new DiskBudgetInput("C:\\", null), new DiskBudgetInput(null, 50)],
+            _ => null);
+
+        Assert.Collection(estimates,
+            knownVolume =>
+            {
+                Assert.Null(knownVolume.AvailableBytes);
+                Assert.True(knownVolume.HasUnknownFileSizes);
+                Assert.False(knownVolume.IsEnough);
+            },
+            unknownVolume =>
+            {
+                Assert.Equal("Unknown destination", unknownVolume.Volume);
+                Assert.Null(unknownVolume.AvailableBytes);
+                Assert.False(unknownVolume.IsEnough);
+            });
+    }
+
+    [Fact]
+    public void Remaining_time_uses_elapsed_time_after_enough_progress_and_ignores_unknown_or_early_progress()
+    {
+        Assert.Equal(40, EncodePlanner.EstimateRemainingSeconds(100, 20, 10));
+        Assert.Null(EncodePlanner.EstimateRemainingSeconds(0, 20, 10));
+        Assert.Null(EncodePlanner.EstimateRemainingSeconds(100, 0.4, 10));
+        Assert.Null(EncodePlanner.EstimateRemainingSeconds(100, 20, 2.9));
+    }
+
     [Theory]
     [InlineData(0.995, "Visually identical")]
     [InlineData(0.975, "Excellent")]

@@ -228,6 +228,19 @@ public static class EncodePlanner
     public static double GainPercent(long originalBytes, long newBytes) =>
         originalBytes <= 0 ? 0 : Math.Round((1 - (double)newBytes / originalBytes) * 100, 1);
 
+    /// <summary>Estimates the remaining encode time from progress and elapsed wall-clock time.</summary>
+    public static double? EstimateRemainingSeconds(double durationSeconds, double encodedSeconds, double elapsedSeconds)
+    {
+        if (!double.IsFinite(durationSeconds) || durationSeconds <= 0
+            || !double.IsFinite(encodedSeconds) || encodedSeconds <= 0
+            || !double.IsFinite(elapsedSeconds) || elapsedSeconds < 3
+            || encodedSeconds / durationSeconds < 0.005)
+            return null;
+
+        var remaining = elapsedSeconds * Math.Max(0, durationSeconds - encodedSeconds) / encodedSeconds;
+        return double.IsFinite(remaining) ? remaining : null;
+    }
+
     /// <summary>Plain words for an SSIM score (1 = identical pictures).</summary>
     public static string QualityLabel(double ssim) => ssim switch
     {

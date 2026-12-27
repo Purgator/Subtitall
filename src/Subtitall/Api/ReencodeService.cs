@@ -169,6 +169,35 @@ public sealed class ReencodeService
         return results;
     }
 
+    /// <summary>Estimates the temporary space needed for selected files, grouped by destination volume.</summary>
+    public IReadOnlyList<DiskBudgetEstimate> Preflight(IReadOnlyList<string> itemIds)
+    {
+        var files = itemIds.Distinct()
+            .Select(_library.Get)
+            .OfType<MediaItem>()
+            .Select(item => new DiskBudgetInput(DestinationVolume(item.Path), item.SizeBytes > 0 ? item.SizeBytes : null));
+        return DiskBudgetPlanner.Estimate(files, AvailableFreeSpace);
+    }
+
+    private static string? DestinationVolume(string path)
+    {
+        try { return Path.GetPathRoot(path); }
+        catch (ArgumentException) { return null; }
+    }
+
+    private static long? AvailableFreeSpace(string volume)
+    {
+        try
+        {
+            var drive = new DriveInfo(volume);
+            return drive.IsReady ? drive.AvailableFreeSpace : null;
+        }
+        catch (Exception ex) when (ex is IOException or ArgumentException or UnauthorizedAccessException or NotSupportedException or System.Security.SecurityException)
+        {
+            return null;
+        }
+    }
+
     /// <summary>
     /// A re-encoded copy left next to a file by an earlier run of the app still waits for its
     /// decision: it comes back as a finished job. Leftovers of an interrupted encode are removed.
@@ -348,7 +377,7 @@ public sealed class ReencodeService
                     job.Speed = progress.Speed;
                     // Measured on the wall clock: ffmpeg's own speed figure jumps around.
                     var elapsed = (DateTime.UtcNow - started).TotalSeconds;
-                    job.EtaSeconds = job.Percent > 1 && elapsed > 5 ? elapsed * (100 - job.Percent) / job.Percent : null;
+                    job.EtaSeconds = EncodePlanner.EstimateRemainingSeconds(info.DurationSeconds, progress.Seconds, elapsed);
                     if ((DateTime.UtcNow - lastReport).TotalMilliseconds < 700)
                         return;
                     lastReport = DateTime.UtcNow;
