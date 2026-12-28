@@ -100,6 +100,34 @@ public sealed class RenameService(LibraryService library)
         return FlagDuplicateTargets(proposals);
     }
 
+    public RenameProposal BuildMovieProposal(MediaItem item, TmdbMovie movie, string template) =>
+        FlagDuplicateTargets([BuildMovieProposalCore(item, movie, template)])[0];
+
+    public IReadOnlyList<RenameProposal> BuildMovieProposals(
+        IReadOnlyList<(MediaItem Item, TmdbMovie Movie)> movies, string template) =>
+        FlagDuplicateTargets(movies.Select(m => BuildMovieProposalCore(m.Item, m.Movie, template)).ToList());
+
+    private static RenameProposal BuildMovieProposalCore(MediaItem item, TmdbMovie movie, string template)
+    {
+        var year = movie.ReleaseDate is { Length: >= 4 } releaseDate && int.TryParse(releaseDate[..4], out _)
+            ? releaseDate[..4]
+            : "";
+        var title = movie.Title.Replace(": ", " - ", StringComparison.Ordinal);
+        var newName = (string.IsNullOrWhiteSpace(template) ? "{Title} ({Year})" : template)
+            .Replace("{Title}", title, StringComparison.OrdinalIgnoreCase)
+            .Replace("{Year}", year, StringComparison.OrdinalIgnoreCase);
+        newName = Regex.Replace(newName, @"\(\s*\)", "");
+        newName = Regex.Replace(newName, @"\s+", " ").Trim();
+        newName = Regex.Replace(newName, @"[ \-]+$", "");
+        newName = SanitizeFileName(newName + Path.GetExtension(item.Path));
+
+        string? problem = null;
+        var newPath = Path.Combine(Path.GetDirectoryName(item.Path) ?? "", newName);
+        if (!newPath.Equals(item.Path, StringComparison.OrdinalIgnoreCase) && File.Exists(newPath))
+            problem = "A file with the new name already exists";
+        return new RenameProposal(item.Id, item.FileName, newName, problem);
+    }
+
     /// <summary>Two proposals resolving to the same path would collide at apply time — flag them.</summary>
     private IReadOnlyList<RenameProposal> FlagDuplicateTargets(List<RenameProposal> proposals)
     {

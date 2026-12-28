@@ -37,6 +37,44 @@ public sealed class TmdbService(IHttpClientFactory httpFactory, SettingsService 
             .ToList();
     }
 
+    public async Task<IReadOnlyList<TmdbMovie>> SearchMoviesAsync(
+        string query, int? year = null, CancellationToken ct = default)
+    {
+        var yearQuery = year is int y ? $"&primary_release_year={y}" : "";
+        var result = await GetAsync<MovieSearchResponse>(
+            $"/search/movie?query={Uri.EscapeDataString(query)}&include_adult=false{yearQuery}", ct);
+        return (result?.Results ?? [])
+            .Where(m => m.Title is { Length: > 0 })
+            .Select(m => new TmdbMovie(
+                m.Id,
+                m.Title!,
+                m.ReleaseDate,
+                m.PosterPath is { Length: > 0 } poster ? ImageBase + poster : null))
+            .ToList();
+    }
+
+    public async Task<(bool Ok, string Message)> TestKeyAsync(CancellationToken ct = default)
+    {
+        if (!IsConfigured)
+            return (false, "TMDB is disabled or no API key is set");
+
+        try
+        {
+            var result = await GetAsync<AuthenticationDto>("/authentication", ct);
+            return result?.Success == true
+                ? (true, "TMDB API key works")
+                : (false, result?.StatusMessage ?? "TMDB authentication failed");
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
+        }
+    }
+
     /// <summary>Overview, genres, status, poster… plus the official YouTube trailer when TMDB lists one.</summary>
     public async Task<ShowInfo?> GetShowInfoAsync(int showId, CancellationToken ct = default)
     {
@@ -135,6 +173,25 @@ public sealed class TmdbService(IHttpClientFactory httpFactory, SettingsService 
     private sealed class SearchResponse
     {
         public List<ShowDto>? Results { get; set; }
+    }
+
+    private sealed class MovieSearchResponse
+    {
+        public List<MovieDto>? Results { get; set; }
+    }
+
+    private sealed class MovieDto
+    {
+        public int Id { get; set; }
+        public string? Title { get; set; }
+        public string? ReleaseDate { get; set; }
+        public string? PosterPath { get; set; }
+    }
+
+    private sealed class AuthenticationDto
+    {
+        public bool Success { get; set; }
+        public string? StatusMessage { get; set; }
     }
 
     private sealed class ShowDto

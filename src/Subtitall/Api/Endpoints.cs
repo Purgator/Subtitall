@@ -101,6 +101,21 @@ public static class Endpoints
             return Results.Ok(ToDtos(library, affected));
         });
 
+        api.MapPost("/library/movie", async (
+            ChooseMovieRequest request, LibraryService library, MovieDetectionService movies,
+            MediaDetectionService detection, CancellationToken ct) =>
+        {
+            if (string.IsNullOrWhiteSpace(request.Title) || request.Movie is null)
+                return Results.BadRequest(new { message = "A title and a movie are required" });
+            movies.Choose(request.Title, request.Movie);
+            var affected = library.GetAll()
+                .Where(i => !i.Parsed.IsEpisode &&
+                    string.Equals(i.Parsed.Title.Trim(), request.Title.Trim(), StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            await detection.RunAsync(affected, ct);
+            return Results.Ok(ToDtos(library, affected));
+        });
+
         // The user said what one file is (show + season + episode) — for names that say nothing,
         // or say it wrong. Without a show, the file goes back to automatic detection.
         api.MapPost("/library/identify", async (
@@ -354,15 +369,25 @@ public static class Endpoints
             return Results.Ok(settings.Current);
         });
 
+        api.MapPost("/tmdb/test", async (TmdbService tmdb, CancellationToken ct) =>
+        {
+            var result = await tmdb.TestKeyAsync(ct);
+            return Results.Ok(new { result.Ok, result.Message });
+        });
+
         // ---- Rename --------------------------------------------------------
         api.MapGet("/rename/shows", async (string q, ShowMetadataService metadata, CancellationToken ct) =>
             Results.Ok(await metadata.SearchShowsAsync(q, ct)));
 
-        // Proposals come from each file's detected show — the same detection the subtitle
-        // search uses — so the Rename tab works on the same list as the Files tab.
+        api.MapGet("/rename/movies", async (string q, TmdbService tmdb, CancellationToken ct) =>
+            !tmdb.IsConfigured
+                ? Results.BadRequest(new { message = "Movie search needs an enabled TMDB API key" })
+                : Results.Ok(await tmdb.SearchMoviesAsync(q, ct: ct)));
+
+        // TV proposals use the same show detection as subtitle search; movies use their TMDB match.
         api.MapPost("/rename/proposals", async (
             ProposalsRequest request, LibraryService library, MediaDetectionService detection,
-            RenameService rename, SettingsService settings, CancellationToken ct) =>
+            RenameService rename, SettingsService settings, MovieDetectionService movies, CancellationToken ct) =>
         {
             var items = request.ItemIds is { Count: > 0 }
                 ? request.ItemIds.Select(library.Get).OfType<MediaItem>().ToList()
@@ -370,7 +395,39 @@ public static class Endpoints
             await detection.EnsureAsync(items, ct);
 
             var proposals = new List<RenameProposal>();
-            foreach (var group in items.GroupBy(i => i.Detection?.Show is { } s ? ShowDetectionService.Key(s.Show) : ""))
+            var matchedMovies = new List<(MediaItem Item, TmdbMovie Movie)>();
+            foreach (var item in items.Where(i => !i.Parsed.IsEpisode))
+            {
+                if (!MediaNameReader.IsUsable(item.Parsed))
+                {
+                    proposals.Add(new RenameProposal(item.Id, item.FileName, item.FileName, "Not recognised — identify it"));
+                    continue;
+                }
+                if (!movies.IsConfigured)
+                {
+                    proposals.Add(new RenameProposal(item.Id, item.FileName, item.FileName, "Movie renaming needs a TMDB key"));
+                    continue;
+                }
+
+                var movieDetection = item.Movie;
+                if (movieDetection?.Status == DetectionStatus.Resolved && movieDetection.Movie is { } movie)
+                {
+                    matchedMovies.Add((item, movie));
+                    continue;
+                }
+
+                var problem = movieDetection?.Status switch
+                {
+                    DetectionStatus.Ambiguous => "Several movies match — pick one",
+                    DetectionStatus.NotFound => "Movie not found on TMDB — search for it",
+                    _ => "Movie not detected yet",
+                };
+                proposals.Add(new RenameProposal(item.Id, item.FileName, item.FileName, problem));
+            }
+            proposals.AddRange(rename.BuildMovieProposals(matchedMovies, settings.Current.MovieRenameTemplate));
+
+            foreach (var group in items.Where(i => i.Parsed.IsEpisode)
+                         .GroupBy(i => i.Detection?.Show is { } s ? ShowDetectionService.Key(s.Show) : ""))
             {
                 var show = group.First().Detection?.Show;
                 if (show is null)
@@ -512,6 +569,19 @@ public static class Endpoints
             seasons = d.Show?.Seasons ?? [],
             candidates = d.Candidates.Select(ShowDto),
         } : null,
+        movie = item.Movie is { } m ? new
+        {
+            m.Title,
+            status = m.Status switch
+            {
+                DetectionStatus.Resolved => "resolved",
+                DetectionStatus.Ambiguous => "ambiguous",
+                _ => "notFound",
+            },
+            m.ChosenByUser,
+            movie = m.Movie,
+            candidates = m.Candidates,
+        } : null,
         subtitles = item.Subtitles,
     };
 
@@ -531,6 +601,7 @@ public static class Endpoints
     public sealed record DownloadRequest(string ItemId, SubtitleCandidate Candidate);
     public sealed record ProposalsRequest(List<string>? ItemIds);
     public sealed record ChooseShowRequest(string Title, TvShow? Show);
+    public sealed record ChooseMovieRequest(string Title, TmdbMovie? Movie);
     public sealed record IdentifyRequest(string? ItemId, TvShow? Show, int? Season, int? Episode);
     public sealed record SetSeasonRequest(List<string>? ItemIds, int? Season);
     public sealed record ApplyRenameRequest(List<RenameProposal>? Proposals);

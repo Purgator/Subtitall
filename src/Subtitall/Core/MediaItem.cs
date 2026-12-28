@@ -32,6 +32,9 @@ public sealed class MediaItem
     /// <summary>Which show this is, per the metadata sources (null = not looked up yet).</summary>
     public ShowDetection? Detection { get; set; }
 
+    /// <summary>Which movie this is, per TMDB (null = not looked up yet).</summary>
+    public MovieDetection? Movie { get; set; }
+
     /// <summary>Season/episode after guessing (null = not an episode, or nothing to go on yet).</summary>
     public EpisodeGuess? Guess { get; set; }
 

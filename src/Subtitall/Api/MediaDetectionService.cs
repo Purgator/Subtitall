@@ -13,6 +13,7 @@ namespace Subtitall.Api;
 public sealed class MediaDetectionService(
     LibraryService library,
     ShowDetectionService shows,
+    MovieDetectionService movies,
     IEnumerable<ISubtitleProvider> providers,
     SettingsService settings,
     EventBus events,
@@ -42,7 +43,7 @@ public sealed class MediaDetectionService(
     /// <summary>Makes sure every given item has been through detection (runs it if not).</summary>
     public async Task EnsureAsync(IReadOnlyList<MediaItem> items, CancellationToken ct)
     {
-        var pending = items.Where(i => (i.Parsed.IsEpisode && i.Detection is null) || NeedsHashLookup(i)).ToList();
+        var pending = items.Where(i => (i.Parsed.IsEpisode && i.Detection is null) || NeedsMovieDetection(i) || NeedsHashLookup(i)).ToList();
         if (pending.Count > 0)
             await RunAsync(pending, ct);
     }
@@ -56,7 +57,7 @@ public sealed class MediaDetectionService(
     /// </summary>
     public async Task RunAsync(IReadOnlyList<MediaItem> items, CancellationToken ct)
     {
-        if (!items.Any(i => i.Parsed.IsEpisode || NeedsHashLookup(i)))
+        if (!items.Any(i => i.Parsed.IsEpisode || IsMovieCandidate(i) || NeedsHashLookup(i)))
             return;
 
         await _gate.WaitAsync(ct);
@@ -82,6 +83,24 @@ public sealed class MediaDetectionService(
                 await DetectGroupAsync(title, group, ct);
                 events.Publish("library-changed");
             }
+
+            var movieTitles = items
+                .Where(IsMovieCandidate)
+                .Select(i => i.Parsed.Title.Trim())
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            foreach (var title in movieTitles)
+            {
+                ct.ThrowIfCancellationRequested();
+                var group = all
+                    .Where(IsMovieCandidate)
+                    .Where(i => string.Equals(i.Parsed.Title.Trim(), title, StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+                if (group.Count == 0)
+                    continue;
+                await DetectMovieGroupAsync(title, group, ct);
+                events.Publish("library-changed");
+            }
         }
         finally
         {
@@ -91,6 +110,11 @@ public sealed class MediaDetectionService(
 
     private static bool NeedsHashLookup(MediaItem item) =>
         item.IsUnidentified && !item.HashLookupDone && item.NameSource != NameSource.User;
+
+    private bool NeedsMovieDetection(MediaItem item) => IsMovieCandidate(item) && item.Movie is null;
+
+    private bool IsMovieCandidate(MediaItem item) =>
+        movies.IsConfigured && !item.Parsed.IsEpisode && !item.IsUnidentified && item.Parsed.Title.Trim().Length > 0;
 
     /// <summary>
     /// Last resort for files whose name says nothing: ask OpenSubtitles what the file's hash is
@@ -164,5 +188,27 @@ public sealed class MediaDetectionService(
             group[i].Detection = detection;
             group[i].Guess = guesses[i];
         }
+    }
+
+    private async Task DetectMovieGroupAsync(string title, List<MediaItem> group, CancellationToken ct)
+    {
+        MovieDetection detection;
+        try
+        {
+            var year = group.Select(i => i.Parsed.Year).FirstOrDefault(y => y.HasValue);
+            detection = await movies.DetectAsync(title, year, ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Movie detection failed for {Title}", title);
+            detection = new MovieDetection(title, DetectionStatus.NotFound, null, []);
+        }
+
+        foreach (var item in group)
+            item.Movie = detection;
     }
 }

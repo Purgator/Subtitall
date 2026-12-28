@@ -58,10 +58,11 @@ Packaging facts (verified 2026-10; do not "fix" these):
     `MatroskaTitle`, the title stored in an MKV; `MediaItem.NameSource` says which), `EpisodeGuesser`
     (season for files that only carry an episode number — pure, group-aware),
     `ShowDetectionService` (filename title → show, with aliases + episode list; asks via
-    `Ambiguous` when several match; remembers user picks), `LibraryService` (linked videos),
+    `Ambiguous` when several match; remembers user picks), `MovieDetectionService` (filename
+    title/year → TMDB movie; asks when uncertain; remembers user picks), `LibraryService` (linked videos),
     `SettingsService` (%APPDATA%/Subtitall/settings.json), `SubtitleNaming` (`video.<lang>.srt`),
     `MovieHash` (OpenSubtitles 64 KiB head+tail hash), `TextMatch` (token similarity),
-    `TvMazeService` + `TmdbService` + `ShowMetadataService` (merged metadata sources),
+    `TvMazeService` + `TmdbService` + `ShowMetadataService` (merged TV metadata sources),
     `RenameService`, `EpisodeCoverage` + `ShowInfo` (which episodes the linked files cover,
     show metadata/trailer; `GET /api/shows`), `SubtitleSearchService` (fan-out + ranking), `ProviderHealth`
     (circuit breaker + success-rate ranking input), `SubtitleValidator` (payload sanity check).
@@ -70,8 +71,8 @@ Packaging facts (verified 2026-10; do not "fix" these):
     `SubSourceProvider` (key, X-API-Key header, zip payloads).
 - `src/Subtitall/Api/` — minimal-API endpoints (`Endpoints.cs`), `EventBus` (SSE broadcast),
   `BatchSearchService` (one batch search at a time, progress events), `MediaDetectionService`
-  (runs show detection + season guessing per title group after files are added, and before any
-  search or rename; sets `MediaItem.Detection`/`Guess`; providers read `MediaItem.Effective`;
+  (runs show and eligible movie detection + season guessing per title group after files are added,
+  and before any search or rename; sets `MediaItem.Detection`/`Movie`/`Guess`; providers read `MediaItem.Effective`;
   files with an unusable name are first looked up by hash on OpenSubtitles),
   `UpdateService` (electron-updater events → `update-status` SSE + check/install endpoints).
 - **Search feedback is part of the contract**: `SubtitleSearchService` returns a `SearchReport`
@@ -121,11 +122,14 @@ Packaging facts (verified 2026-10; do not "fix" these):
   `farsi_persian`, `brazilian_portuguese`, `chinese_bg_code` (`Languages.ToSubSource`).
   Ids arrive as JSON numbers *or* strings (`FlexibleStringConverter`).
 - **TMDB**: v3 key as `api_key` query param, v4 token (starts `eyJ`) as Bearer header — both
-  accepted in one settings field. Episodes come one season at a time (`/tv/{id}/season/{n}`);
+  accepted in one settings field and checked by `GET /authentication`. Movie title search uses
+  `/search/movie` (optionally filtered by `primary_release_year`); movie detection ranks exact
+  normalized titles first and asks when results remain uncertain. Episodes come one season at a time (`/tv/{id}/season/{n}`);
   `/tv/{id}/alternative_titles` wraps TV titles in `results` (movies use `titles`);
   `/tv/{id}/videos` lists YouTube trailers (`site`, `key`, `type`, `official`) — TVMaze has
-  none, so the Shows tab's trailer always comes from TMDB. Metadata only — TMDB has no subtitles. Used as an optional second rename source behind keyless TVMaze
-  (`ShowMetadataService` merges by normalized name + premiere year).
+  none, so the Shows tab's trailer always comes from TMDB. Metadata only — TMDB has no subtitles.
+  Movies are matched and renamed from TMDB; TV uses it as an optional second source behind
+  keyless TVMaze (`ShowMetadataService` merges by normalized name + premiere year).
 - **TVMaze**: keyless; specials have `number: null` and are NOT season 0; `search/shows` wraps
   results in `{score, show}`; almost every field is nullable. `GET /shows/:id/akas` lists
   alternate titles (romaji anime names, translations); TVMaze search itself matches akas
@@ -144,6 +148,10 @@ Packaging facts (verified 2026-10; do not "fix" these):
   never detect a show two different ways — both go through `ShowDetectionService` +
   `EpisodeGuesser` (via `MediaDetectionService`). When in doubt, ask the user (candidate list),
   don't pick silently; a user's show pick or season override always wins.
+- **Movie detection is shared with the Rename tab**: `MediaDetectionService` matches usable
+  non-episode titles through `MovieDetectionService` when TMDB is enabled. `/api/rename/movies`
+  supports manual search, `/api/library/movie` saves a per-title choice, and the movie template
+  defaults to `{Title} ({Year})` (an absent TMDB release date removes the empty parentheses).
 
 ## Sync facts (do not "fix" these)
 

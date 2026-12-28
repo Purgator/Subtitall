@@ -23,6 +23,9 @@ public sealed class AppSettings
     /// <summary>Template used by the rename feature.</summary>
     public string RenameTemplate { get; set; } = "{Show} - S{Season}E{Episode} - {Title}";
 
+    /// <summary>Template used when renaming movies.</summary>
+    public string MovieRenameTemplate { get; set; } = "{Title} ({Year})";
+
     /// <summary>Re-download and overwrite subtitle files that already exist.</summary>
     public bool OverwriteExisting { get; set; }
 

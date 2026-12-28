@@ -744,6 +744,17 @@ function showResultHtml(show, selected) {
     </div>`;
 }
 
+function movieResultHtml(movie, selected) {
+  return `
+    <div class="show-result movie-result ${selected ? "selected" : ""}" data-movie='${esc(JSON.stringify(movie))}'>
+      ${movie.imageUrl ? `<img src="${esc(movie.imageUrl)}" alt="">` : `<div class="img-placeholder"></div>`}
+      <div class="meta">
+        <div class="name">${esc(movie.title)}</div>
+        <div class="sub">${esc([movie.releaseDate?.slice(0, 4), "TMDB"].filter(Boolean).join(" · "))}</div>
+      </div>
+    </div>`;
+}
+
 function isSameShow(a, b) {
   return !!a && !!b && a.id === b.id && a.source === b.source;
 }
@@ -1057,6 +1068,90 @@ function openIdentifyModal(itemId) {
   input.focus();
 }
 
+function openMovieMatchModal(itemId) {
+  const item = state.items.find((i) => i.id === itemId);
+  if (!item) return;
+  const token = ++detectionModalToken;
+  const root = document.getElementById("modal-root");
+  const alive = () => token === detectionModalToken;
+  const close = () => { detectionModalToken++; root.innerHTML = ""; };
+  const detection = item.movie;
+  let searchToken = 0;
+
+  root.innerHTML = `
+    <div class="modal-backdrop">
+      <div class="modal">
+        <div class="modal-head">
+          <span class="title">Match “${esc(item.parsed.title)}” to a TMDB movie</span>
+          <button class="icon-btn" id="modal-close" title="Close">&#10005;</button>
+        </div>
+        <div class="modal-body detect-body">
+          ${detection?.candidates?.length ? `
+            <div class="detect-section">
+              <div class="detect-label">${detection.status === "ambiguous" ? "Possible matches" : "TMDB search results"}</div>
+              <div class="movie-candidates">${detection.candidates.map((m) => movieResultHtml(m, detection.movie?.id === m.id)).join("")}</div>
+            </div>` : ""}
+          <div class="detect-section">
+            <div class="detect-label">Search TMDB</div>
+            <input class="input movie-search" placeholder="Type a movie title…" autocomplete="off" value="${esc(item.parsed.title)}">
+            <div class="movie-search-results"></div>
+          </div>
+        </div>
+      </div>
+    </div>`;
+
+  const input = root.querySelector(".movie-search");
+  const results = root.querySelector(".movie-search-results");
+  const bindResults = () => {
+    results.querySelectorAll("[data-movie]").forEach((el) => {
+      el.onclick = async () => {
+        if (!alive()) return;
+        try {
+          await post("/api/library/movie", { title: item.parsed.title, movie: JSON.parse(el.dataset.movie) });
+          close();
+          await loadLibrary();
+          if (state.view === "rename") await loadProposals();
+        } catch (err) {
+          toast(`Could not set the movie: ${err.message}`, "err");
+        }
+      };
+    });
+  };
+  root.querySelectorAll(".movie-candidates [data-movie]").forEach((el) => {
+    el.onclick = async () => {
+      if (!alive()) return;
+      try {
+        await post("/api/library/movie", { title: item.parsed.title, movie: JSON.parse(el.dataset.movie) });
+        close();
+        await loadLibrary();
+        if (state.view === "rename") await loadProposals();
+      } catch (err) {
+        toast(`Could not set the movie: ${err.message}`, "err");
+      }
+    };
+  });
+  input.oninput = debounce(async () => {
+    const q = input.value.trim();
+    const mine = ++searchToken;
+    if (q.length < 2) { results.innerHTML = ""; return; }
+    try {
+      const found = await get(`/api/rename/movies?q=${encodeURIComponent(q)}`);
+      if (!alive() || mine !== searchToken) return;
+      results.innerHTML = found.length
+        ? found.map((m) => movieResultHtml(m, false)).join("")
+        : `<div class="hint-text" style="padding:6px 2px">No TMDB results.</div>`;
+      bindResults();
+    } catch (err) {
+      if (!alive() || mine !== searchToken) return;
+      results.innerHTML = `<div class="warn-text" style="padding:6px 2px">${esc(err.message)}</div>`;
+    }
+  }, 350);
+  root.querySelector("#modal-close").onclick = close;
+  root.querySelector(".modal-backdrop").onclick = (e) => { if (e.target.classList.contains("modal-backdrop")) close(); };
+  input.focus();
+  input.select();
+}
+
 // ---------- Rename view -------------------------------------------------------------------------
 
 // Guards against out-of-order proposal responses.
@@ -1084,7 +1179,7 @@ function renderRenameView(main) {
     return;
   }
   if (state.proposals === null) {
-    main.innerHTML = `<div class="panel-empty"><span class="spin"></span> Detecting shows and matching episodes…</div>`;
+    main.innerHTML = `<div class="panel-empty"><span class="spin"></span> Detecting shows and movies…</div>`;
     loadProposals();
     return;
   }
@@ -1093,7 +1188,7 @@ function renderRenameView(main) {
   const applicable = state.proposals.filter((p) => state.proposalChecks[p.itemId] && p.canApply);
   main.innerHTML = `
     <div class="actionbar">
-      <span class="hint-text">Shows are detected from the filenames — the same way the subtitle search sees them. Pick a show or a season where the guess is wrong.</span>
+      <span class="hint-text">TV episodes match against show data; movies match against TMDB. Pick a different match where needed.</span>
       <div class="grow"></div>
       <button class="btn secondary" id="redetect" ${state.renameBusy ? "disabled" : ""}>Detect again</button>
       <button class="btn" id="apply-renames" ${applicable.length && !state.renameBusy ? "" : "disabled"}>
@@ -1106,6 +1201,7 @@ function renderRenameView(main) {
     if (card.dataset.item) bindShowPicker(card, card.dataset.item, () => loadProposals());
     card.querySelectorAll("[data-change]").forEach((btn) => { btn.onclick = () => openDetectionModal(btn.dataset.change); });
     card.querySelectorAll("[data-identify]").forEach((btn) => { btn.onclick = () => openIdentifyModal(btn.dataset.identify); });
+    card.querySelectorAll("[data-match-movie]").forEach((btn) => { btn.onclick = () => openMovieMatchModal(btn.dataset.matchMovie); });
   });
 
   main.querySelectorAll("[data-check]").forEach((box) => {
@@ -1153,6 +1249,7 @@ function renderRenameGroupHtml(group, byItem) {
   const first = group.items[0];
   const d = first.detection;
   const episodes = group.kind === "show" || group.kind === "title";
+  const hasMovies = !episodes && group.items.some((i) => !i.parsed?.isEpisode && i.parsed?.year != null);
   const titles = [...new Set(group.items.map((i) => i.parsed?.title || ""))];
   const quoted = titles.map((t) => `“${t}”`).join(", ");
   // One season block: its picker sits in the header. Several: each gets its own line below.
@@ -1161,7 +1258,10 @@ function renderRenameGroupHtml(group, byItem) {
   let head;
   if (group.kind === "movieSeries") {
     head = `<div class="panel-title">${esc(group.name)} — ${group.items.length} movies</div>
-      <div class="hint-text" style="padding:0 14px 10px">Movies are left alone. If one of them is an episode, <i>Identify</i> it.</div>`;
+      <div class="hint-text" style="padding:0 14px 10px">Movies are matched with TMDB. Pick the right movie or search if needed.</div>`;
+  } else if (hasMovies) {
+    head = `<div class="panel-title">Movies and other files</div>
+      <div class="hint-text" style="padding:0 14px 10px">Movie titles with a year are matched with TMDB; files without a usable title are left for manual identification.</div>`;
   } else if (!episodes) {
     head = `<div class="panel-title">Other files</div>
       <div class="hint-text" style="padding:0 14px 10px">Movies and files without an episode number are left alone. If one of them is an episode, <i>Identify</i> it.</div>`;
@@ -1198,6 +1298,15 @@ function renderRenameGroupHtml(group, byItem) {
   const rowHtml = (item) => {
     const p = byItem[item.id];
     if (!p) return "";
+    const isMovie = !episodes && !item.parsed?.isEpisode && item.parsed?.year != null;
+    const md = item.movie;
+    const movieStatus = !md ? "Movie not detected yet"
+      : md.status === "resolved" ? `Matched: ${md.movie?.title || "movie"}${md.movie?.releaseDate ? ` (${md.movie.releaseDate.slice(0, 4)})` : ""}${md.chosenByUser ? " · chosen by you" : ""}`
+      : md.status === "ambiguous" ? "Several movies could match"
+      : "No exact TMDB match";
+    const candidates = md?.candidates?.length
+      ? `<div class="hint-text">Candidates: ${md.candidates.slice(0, 3).map((m) => `${esc(m.title)}${m.releaseDate ? ` (${esc(m.releaseDate.slice(0, 4))})` : ""}`).join(" · ")}</div>`
+      : "";
     return `
       <tr class="${p.problem ? "problem" : ""}">
         <td class="col-check"><input type="checkbox" data-check="${esc(p.itemId)}"
@@ -1205,8 +1314,9 @@ function renderRenameGroupHtml(group, byItem) {
         <td title="${esc(p.oldName)}">${esc(p.oldName)}</td>
         <td class="arrow">&#8594;</td>
         <td class="new-name" title="${esc(p.problem || p.note || p.newName)}">
+          ${isMovie ? `<div class="hint-text">${esc(movieStatus)}</div>${candidates}<button class="btn small secondary" data-match-movie="${esc(item.id)}">Match movie…</button>` : ""}
           ${p.problem ? `<span class="rename-problem">${esc(p.problem)}</span>` : esc(p.newName)}
-          ${episodes ? "" : `<button class="btn small secondary" data-identify="${esc(item.id)}">Identify…</button>`}
+          ${episodes || isMovie ? "" : `<button class="btn small secondary" data-identify="${esc(item.id)}">Identify…</button>`}
           ${p.note ? `<span class="guess-badge ${item.guess?.confidence === "low" ? "low" : ""}" title="${esc(p.note)}">guessed</span>` : ""}
         </td>
       </tr>`;
@@ -1493,7 +1603,7 @@ function renderSettingsView(main) {
 
       <div class="settings-section">
         <h3>Rename sources</h3>
-        <div class="desc">TVMaze is always on (no key needed). TMDB fills the gaps when a show or episode is missing on TVMaze.</div>
+        <div class="desc">TVMaze is always on (no key needed) for shows. TMDB matches movies and can fill gaps in show or episode metadata.</div>
 
         <div class="provider-card ${s.tmdb.enabled ? "enabled" : ""}" id="card-tmdb">
           <div class="head">
@@ -1503,6 +1613,11 @@ function renderSettingsView(main) {
           </div>
           <div class="fields">
             <div class="settings-row"><label>API key</label><input class="input" id="tmdb-key" value="${esc(s.tmdb.apiKey)}" placeholder="${state.meta?.builtInKeys?.tmdb ? "Using built-in key — paste yours to override" : "Required"}"></div>
+            <div class="settings-row">
+              <label></label>
+              <button class="btn small secondary" id="tmdb-test-key">Test key</button>
+              <span id="tmdb-key-status" class="hint-text"></span>
+            </div>
           </div>
         </div>
       </div>
@@ -1517,8 +1632,9 @@ function renderSettingsView(main) {
 
       <div class="settings-section">
         <h3>Renaming</h3>
-        <div class="desc">Placeholders: <code>{Show}</code>, <code>{Season}</code>, <code>{Episode}</code>, <code>{Title}</code></div>
+        <div class="desc">TV placeholders: <code>{Show}</code>, <code>{Season}</code>, <code>{Episode}</code>, <code>{Title}</code>. Movie placeholders: <code>{Title}</code>, <code>{Year}</code>.</div>
         <div class="settings-row"><label>Template</label><input class="input" id="rename-template" value="${esc(s.renameTemplate)}" style="max-width:430px"></div>
+        <div class="settings-row"><label>Movie template</label><input class="input" id="movie-rename-template" value="${esc(s.movieRenameTemplate || "{Title} ({Year})")}" style="max-width:430px"></div>
       </div>
 
       <div class="settings-section">
@@ -1563,6 +1679,7 @@ function renderSettingsView(main) {
       reencode: { ...reSettings(), ffmpegPath: main.querySelector("#ffmpeg-folder").value.trim() },
       overwriteExisting: main.querySelector("#overwrite").checked,
       renameTemplate: main.querySelector("#rename-template").value.trim() || "{Show} - S{Season}E{Episode} - {Title}",
+      movieRenameTemplate: main.querySelector("#movie-rename-template").value.trim() || "{Title} ({Year})",
     };
   };
 
@@ -1608,6 +1725,25 @@ function renderSettingsView(main) {
       out.textContent = loginText(result);
       out.className = result.ok ? "hint-text ok-text" : "warn-text";
       loadProviderStatus();
+    } catch (err) {
+      out.textContent = err.message;
+      out.className = "warn-text";
+    } finally {
+      btn.disabled = false;
+    }
+  };
+
+  main.querySelector("#tmdb-test-key").onclick = async () => {
+    const btn = main.querySelector("#tmdb-test-key");
+    const out = main.querySelector("#tmdb-key-status");
+    btn.disabled = true;
+    out.textContent = "Testing…";
+    try {
+      clearTimeout(settingsSaveTimer);
+      await save();
+      const result = await post("/api/tmdb/test");
+      out.textContent = result.message;
+      out.className = result.ok ? "hint-text ok-text" : "warn-text";
     } catch (err) {
       out.textContent = err.message;
       out.className = "warn-text";

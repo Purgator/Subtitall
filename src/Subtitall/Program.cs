@@ -14,6 +14,7 @@ builder.Services.AddSingleton<TvMazeService>();
 builder.Services.AddSingleton<TmdbService>();
 builder.Services.AddSingleton<ShowMetadataService>();
 builder.Services.AddSingleton<ShowDetectionService>();
+builder.Services.AddSingleton<MovieDetectionService>();
 builder.Services.AddSingleton<MediaDetectionService>();
 builder.Services.AddSingleton<SettingsService>();
 builder.Services.AddSingleton<LibraryService>();
