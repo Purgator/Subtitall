@@ -53,7 +53,9 @@ const state = {
     ffmpeg: null,         // what /api/reencode/status says about ffmpeg (null = not asked yet)
     jobs: {},             // itemId -> job (queued, encoding, checking, done, failed)
     running: false,
-    trial: null,          // the trial on short excerpts, running or finished
+    trials: {},           // itemId -> cached trial on short excerpts
+    space: null,          // last disk-space preflight for the current selection
+    spaceSignature: null, // selection and applicable trial results represented by space
     files: null,          // itemId -> { info, advice } (null = not analysed yet)
     checks: {},           // itemId -> ticked for re-encoding
     tested: {},           // group key -> quality level chosen after a trial
@@ -238,10 +240,16 @@ function connectEvents() {
         renderReencodeRow(data.itemId);
         break;
       }
-      case "reencode-trial":
-        if (state.reencode.trial) Object.assign(state.reencode.trial, data);
-        if (reencodeModal?.kind === "trial") renderReencodeModal();
+      case "reencode-trial": {
+        const trial = state.reencode.trials[data.itemId];
+        if (trial) Object.assign(trial, data);
+        // Only the row's status moves: the list is not rebuilt under the user's cursor.
+        const cell = state.view === "reencode" && document.querySelector(`[data-re-status="${data.itemId}"]`);
+        const item = cell && state.items.find((i) => i.id === data.itemId);
+        if (item) cell.innerHTML = reStatusHtml(item);
+        if (reencodeModal?.kind === "trial" && reencodeModal.itemId === data.itemId) renderReencodeModal();
         break;
+      }
       case "batch-started":
         state.searching = true;
         state.progress = { done: 0, total: data.total };
@@ -1914,7 +1922,7 @@ function applyReencodeState(s) {
   const r = state.reencode;
   r.running = s.running;
   r.jobs = Object.fromEntries(s.jobs.map((j) => [j.itemId, j]));
-  r.trial = s.trial;
+  r.trials = Object.fromEntries((s.trials || []).map((t) => [t.itemId, t]));
 }
 
 async function loadReencodeStatus() {
@@ -1980,6 +1988,115 @@ function videoInfoText(info) {
   if (info.bitRate) parts.push(`${(info.bitRate / 1e6).toFixed(info.bitRate >= 1e7 ? 0 : 1)} Mb/s`);
   if (info.hdr) parts.push("HDR");
   return parts.join(" · ");
+}
+
+function trialFor(itemId) {
+  return state.reencode.trials[itemId];
+}
+
+function trialValid(trial) {
+  if (!trial || trial.state === "failed") return false;
+  const settings = reSettings();
+  return trial.codec === settings.codec && trial.speed === settings.speed && Number(trial.maxHeight) === Number(settings.maxHeight);
+}
+
+function selectedReencodeItems() {
+  const r = state.reencode;
+  return state.items.filter((item) => r.checks[item.id] && r.files?.[item.id]?.advice.possible
+    && (!r.jobs[item.id] || r.jobs[item.id].state === "failed"));
+}
+
+function reGroupFor(itemId) {
+  return mediaGroups().find((group) => group.items.some((item) => item.id === itemId));
+}
+
+function reSelectionRequests(items = selectedReencodeItems()) {
+  return items.map((item) => ({
+    itemId: item.id,
+    quality: state.reencode.tested[reGroupFor(item.id)?.key] || reSettings().quality,
+  }));
+}
+
+function reencodeSpaceSignature(items = reSelectionRequests()) {
+  return JSON.stringify(items.map((request) => {
+    const trial = trialFor(request.itemId);
+    const level = trialValid(trial) ? trial.levels?.find((entry) => entry.quality === request.quality) : null;
+    return { ...request, trialState: trialValid(trial) ? trial.state : null, estimatedBytes: level?.estimatedBytes ?? null };
+  }));
+}
+
+let reSpaceToken = 0;
+
+async function refreshReencodeSpace() {
+  const r = state.reencode;
+  const items = reSelectionRequests();
+  const signature = reencodeSpaceSignature(items);
+  if (r.space !== null && r.spaceSignature === signature) {
+    updateReencodeSelectionSummary();
+    return;
+  }
+  const token = ++reSpaceToken;
+  if (!items.length) {
+    r.space = [];
+    r.spaceSignature = signature;
+    updateReencodeSelectionSummary();
+    return;
+  }
+  r.space = null;
+  r.spaceSignature = null;
+  updateReencodeSelectionSummary();
+  try {
+    const budgets = await post("/api/reencode/preflight", { items });
+    if (token !== reSpaceToken) return;
+    r.space = budgets;
+    r.spaceSignature = signature;
+  } catch {
+    if (token !== reSpaceToken) return;
+    r.space = [];
+    r.spaceSignature = signature;
+  }
+  updateReencodeSelectionSummary();
+}
+
+const refreshReencodeSpaceDebounced = debounce(() => refreshReencodeSpace().catch(console.error), 250);
+
+function reSelectionSummaryHtml() {
+  const selected = selectedReencodeItems();
+  const r = state.reencode;
+  const budgets = r.spaceSignature === reencodeSpaceSignature() && r.space?.length ? r.space : null;
+  const required = budgets
+    ? budgets.reduce((sum, budget) => sum + budget.requiredBytes, 0)
+    : selected.reduce((sum, item) => sum + (item.sizeBytes || 0), 0);
+  const estimate = required ? ` · approximately ${formatSize(required)}` : "";
+  const insufficient = budgets?.filter((budget) => budget.isInsufficient) || [];
+  const warningTitle = insufficient.map((budget) =>
+    `${budget.volume}: ${formatSize(budget.availableBytes)} free; approximately ${formatSize(budget.requiredBytes)} expected`).join("\n");
+  return `<span>${selected.length} selected${estimate}</span>${insufficient.length
+    ? `<span class="re-warn-triangle" role="img" aria-label="Not enough free disk space" title="${esc(warningTitle)}">&#9888;</span>` : ""}`;
+}
+
+function updateReencodeSelectionSummary() {
+  const summary = document.getElementById("re-selection-summary");
+  if (summary) summary.innerHTML = reSelectionSummaryHtml();
+  syncReencodeSelectionControls();
+}
+
+function syncReencodeSelectionControls() {
+  const canSelect = (items) => items.filter((item) => state.reencode.files?.[item.id]?.advice.possible
+    && (!state.reencode.jobs[item.id] || state.reencode.jobs[item.id].state === "failed"));
+  const sync = (checkbox, items) => {
+    if (!checkbox) return;
+    const available = canSelect(items);
+    const selected = available.filter((item) => state.reencode.checks[item.id]).length;
+    checkbox.checked = available.length > 0 && selected === available.length;
+    checkbox.indeterminate = selected > 0 && selected < available.length;
+    checkbox.disabled = available.length === 0;
+  };
+  sync(document.querySelector("#re-select-all"), state.items);
+  document.querySelectorAll("[data-re-group-check]").forEach((checkbox) => {
+    const group = mediaGroups().find((item) => item.key === checkbox.dataset.reGroupCheck);
+    if (group) sync(checkbox, group.items);
+  });
 }
 
 // ---- ffmpeg: guide and install --------------------------------------------------------------------
@@ -2158,7 +2275,20 @@ function reStatusHtml(item) {
   const file = r.files?.[item.id];
   if (!job) {
     if (!file) return `<span class="hint-text">…</span>`;
-    return file.advice.recommended ? "" : `<span class="hint-text" title="You can still tick it">${esc(file.advice.reason)}</span>`;
+    const trial = trialFor(item.id);
+    const group = reGroupFor(item.id);
+    if (trialValid(trial)) {
+      if (trial.state === "running")
+        return `<span class="hint-text"><span class="spin"></span> Testing… ${Math.round(trial.percent || 0)}%</span>`;
+      const quality = r.tested[group?.key] || reSettings().quality;
+      const level = trial.levels?.find((entry) => entry.quality === quality) || trial.levels?.[0];
+      if (trial.state === "done" && level)
+        return `<button class="re-test-chip" data-re="trial-open" data-id="${item.id}" data-group="${esc(group?.key || "")}" title="Open the cached test">Tested · ${formatSize(level.estimatedBytes)} ${gainHtml(level.gainPercent)}</button>`;
+    }
+    const advice = file.advice.recommended ? "" : `<span class="hint-text" title="You can still tick it">${esc(file.advice.reason)}</span>`;
+    const test = file.advice.possible
+      ? `<button class="linkish re-test-link" data-re="trial-item" data-id="${item.id}" data-group="${esc(group?.key || "")}">Test</button>` : "";
+    return `${advice} ${test}`;
   }
   switch (job.state) {
     case "queued":
@@ -2183,22 +2313,26 @@ function reStatusHtml(item) {
           : job.quality ? `<span class="re-quality" title="Measured on a few excerpts (SSIM ${job.ssim})">${esc(job.quality)}</span>` : ""}
         <span class="re-row-actions">
           <button class="btn small secondary" data-re="compare" data-id="${item.id}">Compare</button>
-          ${worse ? "" : `<button class="btn small" data-re="apply" data-id="${item.id}" title="Delete the original and keep the new file">Keep new</button>`}
+          ${worse && !reSettings().keepOriginal ? "" : `<button class="btn small" data-re="apply" data-id="${item.id}" title="${reSettings().keepOriginal ? "Keep the original and the re-encoded copy" : "Delete the original and keep the new file"}">${reSettings().keepOriginal ? "Keep both" : "Keep new"}</button>`}
           <button class="btn small secondary" data-re="revert" data-id="${item.id}" title="Delete the new file and keep the original">Undo</button>
         </span>`;
     }
   }
 }
 
-function reRowHtml(item) {
+function reRowHtml(item, groupKey) {
   const r = state.reencode;
   const file = r.files?.[item.id];
   const job = r.jobs[item.id];
+  const trial = trialFor(item.id);
+  const tested = trialValid(trial);
   const locked = !!job && job.state !== "failed";
   return `
-    <tr data-re-row="${item.id}">
+    <tr data-re-row="${item.id}" class="${tested ? "re-tested" : ""}">
       <td class="col-check"><input type="checkbox" data-re-check="${item.id}" ${r.checks[item.id] && !locked ? "checked" : ""} ${locked || !file?.advice.possible ? "disabled" : ""}></td>
-      <td title="${esc(item.path)}">${esc(item.fileName)}</td>
+      <td title="${esc(item.path)}">${tested
+        ? `<button class="re-tested-name" data-re="trial-open" data-id="${item.id}" data-group="${esc(groupKey)}">${esc(item.fileName)}</button>`
+        : esc(item.fileName)}</td>
       <td class="col-video">${esc(videoInfoText(file?.info))}</td>
       <td class="col-size">${formatSize(job?.originalBytes || item.sizeBytes)}</td>
       <td class="col-status" data-re-status="${item.id}">${reStatusHtml(item)}</td>
@@ -2211,11 +2345,12 @@ function reGroupActionsHtml(group) {
   const keepable = done.filter((j) => j.gainPercent > 0);
   const parts = [];
   if (selected.length) {
-    parts.push(`<button class="btn small secondary" data-re="trial" data-group="${esc(group.key)}" title="Encode short excerpts of one file at each quality level, and compare">Test on one file</button>`);
+    parts.push(`<button class="btn small secondary" data-re="trial" data-group="${esc(group.key)}" data-id="${selected[0].id}" title="Test the first selected file at every quality level, or reopen its cached test">Test quality levels</button>`);
     parts.push(`<button class="btn small" data-re="start" data-group="${esc(group.key)}">Re-encode ${selected.length} file${selected.length === 1 ? "" : "s"}</button>`);
   }
   if (done.length > 1) {
-    if (keepable.length) parts.push(`<button class="btn small" data-re="apply-group" data-group="${esc(group.key)}" title="Delete the originals and keep the new files">Keep ${keepable.length} new files</button>`);
+    const canKeep = reSettings().keepOriginal ? done.length : keepable.length;
+    if (canKeep) parts.push(`<button class="btn small" data-re="apply-group" data-group="${esc(group.key)}" title="${reSettings().keepOriginal ? "Keep originals and re-encoded copies" : "Delete the originals and keep the new files"}">${reSettings().keepOriginal ? `Keep both ${canKeep} files` : `Keep ${canKeep} new files`}</button>`);
     parts.push(`<button class="btn small secondary" data-re="revert-group" data-group="${esc(group.key)}" title="Delete the new files and keep the originals">Undo all</button>`);
   }
   return parts.join("");
@@ -2237,6 +2372,7 @@ function reGroupHtml(group) {
   return `
     <div class="card re-group" data-re-group="${esc(group.key)}">
       <div class="group-head">
+        <label class="re-group-select"><input type="checkbox" data-re-group-check="${esc(group.key)}" aria-label="Select all videos in ${esc(group.name)}"> Select show</label>
         <div class="meta">
           <div class="name">${name}</div>
           <div class="sub" data-re-summary>${esc(reGroupSummary(group))}</div>
@@ -2245,7 +2381,7 @@ function reGroupHtml(group) {
       </div>
       <table class="file-table re-table">
         <thead><tr><th class="col-check"></th><th>File</th><th class="col-video">Video</th><th class="col-size">Size</th><th class="col-status">Re-encoding</th></tr></thead>
-        <tbody>${group.items.map(reRowHtml).join("")}</tbody>
+        <tbody>${group.items.map((item) => reRowHtml(item, group.key)).join("")}</tbody>
       </table>
     </div>`;
 }
@@ -2262,6 +2398,7 @@ function reOptionsHtml() {
   return `
     <div class="actionbar re-options">
       <label>Quality ${select("re-quality", s.quality, Object.entries(RE_LEVELS).map(([k, v]) => [k, `${v[0]} — ${v[1]}`]))}</label>
+      <label class="re-keep-original"><input type="checkbox" id="re-keep-original" ${s.keepOriginal ? "checked" : ""}> Keep the originals too</label>
       <span class="linkish hint-text" id="re-more">${state.reencode.showOptions ? "Fewer options" : "More options"}</span>
       <div class="grow"></div>
       <span class="hint-text" title="${esc(f.path)}">ffmpeg ${esc(f.version)} · ${where}</span>
@@ -2278,10 +2415,20 @@ function reOptionsHtml() {
       <div class="re-banner warn">This ffmpeg cannot encode ${RE_CODECS[s.codec][0]} (it was built without <code>${RE_CODECS[s.codec][1]}</code>). Pick another format in <i>More options</i>${f.canDownload && f.source !== "app" ? `, or <span class="linkish" data-re="ffmpeg-install">let Subtitall download a complete ffmpeg</span>` : ""}.</div>` : ""}`;
 }
 
+function reSelectionBarHtml() {
+  return `
+    <div class="actionbar re-selection-bar">
+      <label><input type="checkbox" id="re-select-all" aria-label="Select all videos"> Select all videos</label>
+      <span class="hint-text" id="re-selection-summary">${reSelectionSummaryHtml()}</span>
+      <span class="grow"></span>
+      <button class="btn" data-re="start-selected" ${selectedReencodeItems().length ? "" : "disabled"}>Re-encode selected</button>
+    </div>`;
+}
+
 function reTotalsHtml() {
   const done = reDone();
   if (!done.length) {
-    return `<div class="re-banner">The original files are never touched: each new file is written next to its original, and you decide afterwards — <b>Keep new</b> deletes the original, <b>Undo</b> deletes the new file. Videos already in an efficient format are left unticked.</div>`;
+    return `<div class="re-banner">The original files are never touched while encoding. Afterward, <b>${reSettings().keepOriginal ? "Keep both" : "Keep new"}</b> accepts the re-encoded copy${reSettings().keepOriginal ? " beside the original" : " and deletes the original"}; <b>Undo</b> deletes the new file. Videos already in an efficient format are left unticked.</div>`;
   }
   const before = done.reduce((s, j) => s + j.originalBytes, 0), after = done.reduce((s, j) => s + j.newBytes, 0);
   const keepable = done.filter((j) => j.gainPercent > 0).length;
@@ -2289,7 +2436,7 @@ function reTotalsHtml() {
     <div class="re-banner totals">
       <span><b>${done.length}</b> file${done.length === 1 ? "" : "s"} re-encoded, waiting for your decision: ${formatSize(before)} → <b>${formatSize(after)}</b> ${gainHtml(before ? Math.round((1 - after / before) * 1000) / 10 : 0)} <span class="hint-text">Both versions are on your disk until you decide.</span></span>
       <span class="grow"></span>
-      ${keepable ? `<button class="btn small" data-re="apply-all">Keep all new files</button>` : ""}
+      ${reSettings().keepOriginal ? `<button class="btn small" data-re="apply-all">Keep both ${done.length} files</button>` : keepable ? `<button class="btn small" data-re="apply-all">Keep all new files</button>` : ""}
       <button class="btn small secondary" data-re="revert-all">Undo all</button>
     </div>`;
 }
@@ -2355,7 +2502,7 @@ function renderReencodeView(main) {
   }
 
   const activeJobs = Object.values(r.jobs).some((job) => ["queued", "encoding", "checking"].includes(job.state));
-  main.innerHTML = `${reOptionsHtml()}${activeJobs ? `<div id="re-queue-summary" class="re-banner re-queue-summary" role="region" aria-label="Re-encode queue progress">${reQueueSummaryContent()}</div>` : ""}${reTotalsHtml()}${mediaGroups().map(reGroupHtml).join("")}`;
+  main.innerHTML = `${reOptionsHtml()}${reSelectionBarHtml()}${activeJobs ? `<div id="re-queue-summary" class="re-banner re-queue-summary" role="region" aria-label="Re-encode queue progress">${reQueueSummaryContent()}</div>` : ""}${reTotalsHtml()}${mediaGroups().map(reGroupHtml).join("")}`;
 
   const change = (id, key, convert = (v) => v) => {
     const el = main.querySelector(id);
@@ -2363,7 +2510,6 @@ function renderReencodeView(main) {
       await saveReencodeSettings({ [key]: convert(el.value) });
       // What is worth re-encoding depends on the options (a smaller resolution always is).
       if (key !== "quality" && key !== "speed") { r.files = null; r.checks = {}; }
-      if (r.trial && r.trial.state !== "running") post("/api/reencode/trial/cancel").catch(() => {});
       render();
     };
   };
@@ -2372,19 +2518,45 @@ function renderReencodeView(main) {
   change("#re-speed", "speed");
   change("#re-height", "maxHeight", Number);
   main.querySelector("#re-more").onclick = () => { r.showOptions = !r.showOptions; render(); };
+  main.querySelector("#re-keep-original").onchange = async (e) => {
+    await saveReencodeSettings({ keepOriginal: e.target.checked });
+    render();
+  };
 
   main.onchange = (e) => {
     const id = e.target.dataset?.reCheck;
-    if (!id) return;
-    r.checks[id] = e.target.checked;
-    const card = e.target.closest("[data-re-group]");
-    const group = mediaGroups().find((g) => g.key === card.dataset.reGroup);
-    if (group) card.querySelector(".re-group-actions").innerHTML = reGroupActionsHtml(group);
+    if (id) {
+      r.checks[id] = e.target.checked;
+      r.space = null;
+      render();
+      return;
+    }
+    if (e.target.id === "re-select-all") {
+      for (const item of state.items) {
+        if (r.files?.[item.id]?.advice.possible && (!r.jobs[item.id] || r.jobs[item.id].state === "failed"))
+          r.checks[item.id] = e.target.checked;
+      }
+      r.space = null;
+      render();
+      return;
+    }
+    const groupKey = e.target.dataset?.reGroupCheck;
+    if (groupKey) {
+      const group = mediaGroups().find((g) => g.key === groupKey);
+      for (const item of group?.items || []) {
+        if (r.files?.[item.id]?.advice.possible && (!r.jobs[item.id] || r.jobs[item.id].state === "failed"))
+          r.checks[item.id] = e.target.checked;
+      }
+      r.space = null;
+      render();
+    }
   };
   main.onclick = (e) => {
     const el = e.target.closest("[data-re]");
     if (el) reencodeAction(el.dataset.re, el.dataset).catch((err) => toast(err.message, "err"));
   };
+  syncReencodeSelectionControls();
+  refreshReencodeSpaceDebounced();
 }
 
 // Redraws what one file's job changed, without rebuilding the whole view under the user's cursor.
@@ -2404,9 +2576,14 @@ function reReport(outcomes, done) {
 
 async function reApply(ids) {
   if (!ids.length) return;
-  const many = ids.length > 1;
-  if (!confirm(`Keep the new file${many ? "s" : ""} and delete the ${many ? ids.length + " originals" : "original"} for good?\n\nThis cannot be undone.`)) return;
-  reReport(await post("/api/reencode/apply", { itemIds: ids }), (n) => `${n} original${n === 1 ? "" : "s"} replaced by the smaller file`);
+  const keepOriginal = !!reSettings().keepOriginal;
+  if (!keepOriginal) {
+    const many = ids.length > 1;
+    if (!confirm(`Keep the new file${many ? "s" : ""} and delete the ${many ? ids.length + " originals" : "original"} for good?\n\nThis cannot be undone.`)) return;
+  }
+  reReport(await post("/api/reencode/apply", { itemIds: ids, keepOriginal }), (n) => keepOriginal
+    ? `${n} re-encoded cop${n === 1 ? "y" : "ies"} kept beside the original${n === 1 ? "" : "s"} with the quality level in the name`
+    : `${n} original${n === 1 ? "" : "s"} replaced by the smaller file`);
   closeReencodeModal();
 }
 
@@ -2418,54 +2595,39 @@ async function reRevert(ids) {
 
 async function reStart(ids, quality) {
   if (!ids.length) return;
-  if (!(await confirmReencodeDiskSpace(ids, "Before re-encoding"))) return;
   const { queued } = await post("/api/reencode/start", { itemIds: ids, quality: quality || null });
   if (queued) toast(`${queued} file${queued === 1 ? "" : "s"} queued — you can keep using the app`, "ok");
 }
 
-async function confirmReencodeDiskSpace(ids, title) {
-  let budgets;
-  try {
-    budgets = await post("/api/reencode/preflight", { itemIds: ids });
-  } catch (err) {
-    toast(`Could not check destination disk space: ${err.message}`, "err");
-    return false;
+async function reStartSelected() {
+  const selected = selectedReencodeItems();
+  const groups = new Map();
+  for (const item of selected) {
+    const quality = state.reencode.tested[reGroupFor(item.id)?.key] || reSettings().quality;
+    if (!groups.has(quality)) groups.set(quality, []);
+    groups.get(quality).push(item.id);
   }
-  if (!budgets.length) {
-    toast("No selected files are available to re-encode", "err");
-    return false;
-  }
-  const lines = budgets.map((budget) => {
-    const knownSize = formatSize(budget.requiredBytes) || "no source size available";
-    const requiredSize = `${budget.hasUnknownFileSizes ? "at least " : ""}${knownSize}`;
-    const freeSize = formatSize(budget.availableBytes) || "0 B";
-    if (budget.isInsufficient)
-      return `${budget.volume}: INSUFFICIENT — ${freeSize} free; at least ${formatSize(budget.requiredBytes) || "an unknown amount"} estimated (${formatSize(budget.requiredBytes - budget.availableBytes)} short)`;
-    if (budget.availableBytes == null)
-      return `${budget.volume}: free space could not be determined; ${requiredSize} estimated`;
-    if (budget.hasUnknownFileSizes)
-      return `${budget.volume}: ${freeSize} free; ${requiredSize} estimated, but one or more source sizes could not be read`;
-    return `${budget.volume}: ${freeSize} free; ${requiredSize} estimated from original sizes`;
-  });
-  const trialNote = title.includes("trial")
-    ? "This estimate covers the full selected encode that follows; the short trial excerpts use temporary files.\n\n"
-    : "";
-  return confirm(`${title} — disk-space check\n\n${lines.join("\n")}\n\n${trialNote}This is a rough estimate based on original file sizes, not a reservation or guarantee; encoded files can be larger and free space can change. Each completed copy stays beside its original until you keep or undo it. Continue?`);
+  for (const [quality, ids] of groups)
+    await reStart(ids, quality);
 }
 
 async function reencodeAction(action, data) {
   const r = state.reencode;
   const group = data.group != null ? mediaGroups().find((g) => g.key === data.group) : null;
-  const keepable = (items) => reDone(items).filter((j) => j.gainPercent > 0).map((j) => j.itemId);
+  const keepable = (items) => reDone(items).filter((j) => reSettings().keepOriginal || j.gainPercent > 0).map((j) => j.itemId);
   switch (action) {
     case "start": {
       const ids = reSelected(group).map((i) => i.id);
-      // Several files of one show: try on one first, unless that was already done for this group.
-      if (ids.length > 1 && !r.tested[group.key]) openTrialModal(group.key, ids);
+      const tested = trialValid(trialFor(ids[0]));
+      // Several files of one show: try on one first when its test has not been made yet.
+      if (ids.length > 1 && !tested) openTrialModal(group.key, ids, ids[0]);
       else await reStart(ids, r.tested[group.key]);
       break;
     }
-    case "trial": openTrialModal(group.key, reSelected(group).map((i) => i.id)); break;
+    case "trial": openTrialModal(group.key, reSelected(group).map((i) => i.id), data.id); break;
+    case "trial-item":
+    case "trial-open": openTrialModal(data.group, [data.id], data.id); break;
+    case "start-selected": await reStartSelected(); break;
     case "cancel": await post("/api/reencode/cancel", { itemId: data.id }); break;
     case "cancel-all": await post("/api/reencode/cancel", {}); break;
     case "apply": await reApply([data.id]); break;
@@ -2524,27 +2686,29 @@ function positionButtonsHtml(positions, current) {
 
 // ---- Trial (short excerpts at each quality level) ---------------------------------------------------
 
-async function openTrialModal(groupKey, itemIds) {
+async function openTrialModal(groupKey, itemIds, itemId = itemIds[0]) {
   if (!itemIds.length) return;
   const r = state.reencode;
-  // A finished trial of the same file is shown again instead of being redone.
-  const reuse = r.trial && r.trial.itemId === itemIds[0] && r.trial.state !== "failed" && r.trial.codec === reSettings().codec;
-  if (!reuse && !(await confirmReencodeDiskSpace(itemIds, "Before the trial"))) return;
-  reencodeModal = { kind: "trial", groupKey, itemIds, level: state.reencode.tested[groupKey] || reSettings().quality, pos: 0 };
+  const cached = trialFor(itemId);
+  const reuse = trialValid(cached);
+  reencodeModal = { kind: "trial", groupKey, itemIds, itemId, level: state.reencode.tested[groupKey] || reSettings().quality, pos: 0 };
   if (!reuse) {
-    r.trial = { itemId: itemIds[0], fileName: state.items.find((i) => i.id === itemIds[0])?.fileName || "", state: "running", percent: 0, step: "Starting…", levels: [], positions: [] };
+    r.trials[itemId] = {
+      itemId, fileName: state.items.find((i) => i.id === itemId)?.fileName || "", state: "running", percent: 0,
+      step: "Starting…", levels: [], positions: [], codec: reSettings().codec, speed: reSettings().speed, maxHeight: reSettings().maxHeight,
+    };
     renderReencodeModal();
     try {
-      await post("/api/reencode/trial", { itemId: itemIds[0] });
+      await post("/api/reencode/trial", { itemId });
     } catch (err) {
-      r.trial = { ...r.trial, state: "failed", error: err.message };
+      r.trials[itemId] = { ...r.trials[itemId], state: "failed", error: err.message };
     }
   }
   renderReencodeModal();
 }
 
 function trialModalHtml(m) {
-  const t = state.reencode.trial;
+  const t = trialFor(m.itemId);
   const n = m.itemIds.length;
   if (!t) return `<div class="modal-empty">The test was cancelled.</div>`;
   if (t.state === "failed") return `<div class="modal-empty warn-text">The test failed: ${esc(t.error)}</div>`;
@@ -2641,7 +2805,7 @@ function compareModalHtml(m) {
       <span class="hint-text">Both files are on your disk until you decide.</span>
       <div class="grow"></div>
       <button class="btn secondary" id="re-cmp-revert" title="Delete the new file">Undo — keep the original</button>
-      ${worse ? "" : `<button class="btn" id="re-cmp-apply" title="Delete the original">Keep the new file</button>`}
+      ${worse && !reSettings().keepOriginal ? "" : `<button class="btn" id="re-cmp-apply" title="${reSettings().keepOriginal ? "Keep both versions" : "Delete the original"}">${reSettings().keepOriginal ? "Keep both" : "Keep the new file"}</button>`}
     </div>`;
 }
 
@@ -2650,7 +2814,7 @@ function renderReencodeModal() {
   if (!m) return;
   const root = document.getElementById("modal-root");
   const title = m.kind === "trial"
-    ? `Test on “${state.reencode.trial?.fileName || ""}”`
+    ? `Quality test for “${trialFor(m.itemId)?.fileName || ""}”`
     : `Compare “${state.items.find((i) => i.id === m.itemId)?.fileName || ""}”`;
   root.innerHTML = `
     <div class="modal-backdrop">
@@ -2678,16 +2842,16 @@ function renderReencodeModal() {
       await reStart(itemIds, quality);
     };
     root.querySelectorAll("[data-level]").forEach((row) => {
-      row.onclick = () => { if (state.reencode.trial?.state === "done") { m.level = row.dataset.level; renderReencodeModal(); } };
+      row.onclick = () => { if (trialFor(m.itemId)?.state === "done") { m.level = row.dataset.level; renderReencodeModal(); } };
     });
-    on("#re-trial-cancel", guard(async () => { closeReencodeModal(); await post("/api/reencode/trial/cancel"); }));
+    on("#re-trial-cancel", guard(async () => { closeReencodeModal(); await post("/api/reencode/trial/cancel", { itemId: m.itemId }); }));
     on("#re-trial-close", closeReencodeModal);
-    on("#re-skip", guard(async () => { await post("/api/reencode/trial/cancel"); await start(null); }));
+    on("#re-skip", guard(async () => { await post("/api/reencode/trial/cancel", { itemId: m.itemId }); await start(null); }));
     on("#re-trial-go", guard(() => start(m.level)));
     on("#re-trial-again", guard(async () => {
-      await post("/api/reencode/trial/cancel");
-      state.reencode.trial = null;
-      await openTrialModal(m.groupKey, m.itemIds);
+      await post("/api/reencode/trial/cancel", { itemId: m.itemId });
+      delete state.reencode.trials[m.itemId];
+      await openTrialModal(m.groupKey, m.itemIds, m.itemId);
     }));
   } else {
     on("#re-cmp-apply", guard(() => reApply([m.itemId])));

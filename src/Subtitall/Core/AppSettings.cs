@@ -46,6 +46,9 @@ public sealed class ReencodeSettings
 
     /// <summary>Scale taller videos down to this height; 0 keeps the resolution.</summary>
     public int MaxHeight { get; set; }
+
+    /// <summary>Keep the original file when accepting a re-encoded copy.</summary>
+    public bool KeepOriginal { get; set; }
 }
 
 public sealed class ProviderSettings

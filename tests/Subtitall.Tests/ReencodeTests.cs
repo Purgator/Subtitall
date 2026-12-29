@@ -258,6 +258,18 @@ public class ReencodeTests
         Assert.Equal(0, EncodePlanner.GainPercent(0, 10));
     }
 
+    [Theory]
+    [InlineData("video.mkv", QualityLevel.High, "video.best-quality.mkv")]
+    [InlineData("video.mp4", QualityLevel.Balanced, "video.balanced.mp4")]
+    [InlineData("video.avi", QualityLevel.Compact, "video.smallest.mkv")]
+    public void Kept_copy_name_includes_quality_and_is_not_a_pending_file(string source, QualityLevel quality, string expected)
+    {
+        var kept = EncodePlanner.KeptCopyPath(Path.Combine("C:\\videos", source), quality);
+
+        Assert.Equal(Path.Combine("C:\\videos", expected), kept);
+        Assert.False(EncodePlanner.IsPendingFile(kept));
+    }
+
     [Fact]
     public void Disk_budget_sums_files_on_the_same_volume()
     {
@@ -302,6 +314,19 @@ public class ReencodeTests
                 Assert.Null(unknownVolume.AvailableBytes);
                 Assert.False(unknownVolume.IsEnough);
             });
+    }
+
+    [Theory]
+    [InlineData(null, 10L, false)]
+    [InlineData(10L, null, false)]
+    [InlineData(10L, 11L, false)]
+    [InlineData(10L, 9L, true)]
+    public void Disk_budget_warns_only_when_known_space_is_below_known_expected_size(long? needed, long? available, bool insufficient)
+    {
+        var estimate = Assert.Single(DiskBudgetPlanner.Estimate(
+            [new DiskBudgetInput("C:\\", needed)], _ => available));
+
+        Assert.Equal(insufficient, estimate.IsInsufficient);
     }
 
     [Fact]

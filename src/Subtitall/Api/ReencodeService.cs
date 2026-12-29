@@ -45,6 +45,7 @@ public sealed class ReencodeTrial
 }
 
 public sealed record ReencodeOutcome(string ItemId, bool Ok, string? Error);
+public sealed record ReencodePreflightItem(string? ItemId, QualityLevel? Quality);
 
 /// <summary>
 /// Re-encodes videos to save space, one at a time. The original is never touched: the new file is
@@ -63,7 +64,7 @@ public sealed class ReencodeService
     private readonly Dictionary<string, ReencodeJob> _jobs = [];
     private readonly ConcurrentDictionary<string, (long Size, DateTime Modified, VideoInfo Info)> _probes = new(StringComparer.OrdinalIgnoreCase);
     private Task? _worker;
-    private ReencodeTrial? _trial;
+    private readonly Dictionary<string, ReencodeTrial> _trials = new(StringComparer.Ordinal);
     private int _trialCount;
 
     /// <summary>Excerpts and comparison pictures; nothing of value.</summary>
@@ -90,7 +91,7 @@ public sealed class ReencodeService
             {
                 running = _jobs.Values.Any(j => j.State is ReencodeState.Queued or ReencodeState.Encoding or ReencodeState.Checking),
                 jobs = _jobs.Values.Select(JobDto).ToList(),
-                trial = _trial is { } t ? TrialDto(t) : null,
+                trials = _trials.Values.Select(TrialDto).ToList(),
             };
         }
     }
@@ -125,6 +126,8 @@ public sealed class ReencodeService
         positions = t.Positions,
         levels = t.Levels.ToList(),
         codec = t.Options.Codec,
+        speed = t.Options.Speed,
+        maxHeight = t.Options.MaxHeight,
     };
 
     private void PublishStatus() => _events.Publish("reencode-changed", Status());
@@ -170,13 +173,36 @@ public sealed class ReencodeService
     }
 
     /// <summary>Estimates the temporary space needed for selected files, grouped by destination volume.</summary>
-    public IReadOnlyList<DiskBudgetEstimate> Preflight(IReadOnlyList<string> itemIds)
+    public IReadOnlyList<DiskBudgetEstimate> Preflight(IReadOnlyList<ReencodePreflightItem> items)
     {
-        var files = itemIds.Distinct()
-            .Select(_library.Get)
-            .OfType<MediaItem>()
-            .Select(item => new DiskBudgetInput(DestinationVolume(item.Path), item.SizeBytes > 0 ? item.SizeBytes : null));
+        var files = items
+            .Where(item => !string.IsNullOrEmpty(item.ItemId))
+            .DistinctBy(item => item.ItemId)
+            .Select(request => (Item: _library.Get(request.ItemId!), request.Quality))
+            .Where(entry => entry.Item is not null)
+            .Select(entry => new DiskBudgetInput(DestinationVolume(entry.Item!.Path), ExpectedBytes(entry.Item, entry.Quality)));
         return DiskBudgetPlanner.Estimate(files, AvailableFreeSpace);
+    }
+
+    private long? ExpectedBytes(MediaItem item, QualityLevel? quality)
+    {
+        lock (_lock)
+        {
+            if (quality is { } level
+                && _trials.TryGetValue(item.Id, out var trial)
+                && TrialMatchesCurrentSettings(trial)
+                && trial.Levels.FirstOrDefault(result => result.Quality == level) is { EstimatedBytes: > 0 } estimate)
+                return estimate.EstimatedBytes;
+        }
+        return item.SizeBytes > 0 ? item.SizeBytes : null;
+    }
+
+    private bool TrialMatchesCurrentSettings(ReencodeTrial trial)
+    {
+        var options = EncodeOptions.From(_settings.Current.Reencode);
+        return trial.Options.Codec == options.Codec
+            && trial.Options.Speed == options.Speed
+            && trial.Options.MaxHeight == options.MaxHeight;
     }
 
     private static string? DestinationVolume(string path)
@@ -359,7 +385,7 @@ public sealed class ReencodeService
         if (!tools.Encoders.Contains(EncodePlanner.Encoder(job.Options.Codec)))
             throw new InvalidOperationException($"This ffmpeg cannot encode {job.Options.Codec} ({EncodePlanner.Encoder(job.Options.Codec)} is missing)");
         job.OriginalBytes = info.SizeBytes;
-        EnsureFreeSpace(source, info.SizeBytes);
+        EnsureFreeSpace(source, ExpectedBytes(item, job.Options.Quality) ?? info.SizeBytes);
 
         var pending = EncodePlanner.PendingPath(source);
         var part = pending + ".part";
@@ -473,9 +499,10 @@ public sealed class ReencodeService
     // ---- Keep / discard ----------------------------------------------------------------------
 
     /// <summary>Keeps the new files: each original is deleted and the new file takes its name.</summary>
-    public IReadOnlyList<ReencodeOutcome> Apply(IReadOnlyList<string> itemIds)
+    public IReadOnlyList<ReencodeOutcome> Apply(IReadOnlyList<string> itemIds, bool keepOriginal)
     {
         var outcomes = new List<ReencodeOutcome>();
+        var libraryChanged = false;
         foreach (var id in itemIds.Distinct())
         {
             ReencodeJob? job;
@@ -488,6 +515,17 @@ public sealed class ReencodeService
                 if (!File.Exists(newPath))
                     throw new InvalidOperationException("The new file is gone — the original was kept");
                 var source = item.Path;
+                if (keepOriginal)
+                {
+                    var keptCopy = EncodePlanner.KeptCopyPath(source, job.Options.Quality);
+                    if (File.Exists(keptCopy))
+                        throw new InvalidOperationException($"{Path.GetFileName(keptCopy)} already exists in this folder");
+                    File.Move(newPath, keptCopy);
+                    ForgetTrial(id);
+                    Forget(id);
+                    outcomes.Add(new ReencodeOutcome(id, true, null));
+                    continue;
+                }
                 var final = EncodePlanner.FinalPath(source);
                 if (string.Equals(final, source, StringComparison.OrdinalIgnoreCase))
                 {
@@ -503,6 +541,8 @@ public sealed class ReencodeService
                 }
                 _probes.TryRemove(source, out _);
                 _library.Replace(item, final);
+                libraryChanged = true;
+                ForgetTrial(id);
                 Forget(id);
                 outcomes.Add(new ReencodeOutcome(id, true, null));
             }
@@ -513,7 +553,8 @@ public sealed class ReencodeService
         }
         if (outcomes.Count > 0)
         {
-            _events.Publish("library-changed");
+            if (libraryChanged)
+                _events.Publish("library-changed");
             PublishStatus();
         }
         return outcomes;
@@ -550,6 +591,14 @@ public sealed class ReencodeService
     {
         lock (_lock) _jobs.Remove(itemId);
         DeleteQuietly(Path.Combine(_workDirectory, $"item-{itemId}"));
+    }
+
+    private void ForgetTrial(string itemId)
+    {
+        ReencodeTrial? trial;
+        lock (_lock) _trials.Remove(itemId, out trial);
+        if (trial is not null)
+            DeleteQuietly(Path.Combine(_workDirectory, trial.Key));
     }
 
     private void DeleteQuietly(string directory)
@@ -619,13 +668,15 @@ public sealed class ReencodeService
     public bool StartTrial(string itemId)
     {
         ReencodeTrial trial;
+        ReencodeTrial? previous;
         lock (_lock)
         {
-            if (_trial is { State: "running" } || _worker is { IsCompleted: false })
+            if (_trials.Values.Any(existing => existing.State == "running") || _worker is { IsCompleted: false })
                 return false;
             if (_library.Get(itemId) is not { } item)
                 return false;
-            trial = _trial = new ReencodeTrial
+            _trials.Remove(itemId, out previous);
+            trial = new ReencodeTrial
             {
                 ItemId = itemId,
                 FileName = item.FileName,
@@ -634,7 +685,10 @@ public sealed class ReencodeService
                 OriginalBytes = item.SizeBytes,
                 Step = "Reading the file…",
             };
+            _trials[itemId] = trial;
         }
+        if (previous is not null)
+            DeleteQuietly(Path.Combine(_workDirectory, previous.Key));
         PublishStatus();
         _ = Task.Run(async () =>
         {
@@ -645,7 +699,8 @@ public sealed class ReencodeService
             }
             catch (OperationCanceledException)
             {
-                lock (_lock) { if (_trial == trial) _trial = null; }
+                lock (_lock) { if (_trials.GetValueOrDefault(trial.ItemId) == trial) _trials.Remove(trial.ItemId); }
+                DeleteQuietly(Path.Combine(_workDirectory, trial.Key));
             }
             catch (Exception ex)
             {
@@ -657,15 +712,24 @@ public sealed class ReencodeService
         return true;
     }
 
-    public void CancelTrial()
+    public void CancelTrial(string? itemId = null)
     {
+        List<ReencodeTrial> removed = [];
         lock (_lock)
         {
-            if (_trial is { State: "running" } running)
-                running.Cancellation.Cancel();
-            else
-                _trial = null;
+            var targets = itemId is null
+                ? _trials.Values.ToList()
+                : _trials.TryGetValue(itemId, out var requested) ? [requested] : [];
+            foreach (var trial in targets)
+            {
+                if (trial.State == "running")
+                    trial.Cancellation.Cancel();
+                else if (_trials.Remove(trial.ItemId))
+                    removed.Add(trial);
+            }
         }
+        foreach (var trial in removed)
+            DeleteQuietly(Path.Combine(_workDirectory, trial.Key));
         PublishStatus();
     }
 
@@ -679,8 +743,6 @@ public sealed class ReencodeService
         if (!tools.Encoders.Contains(EncodePlanner.Encoder(trial.Options.Codec)))
             throw new InvalidOperationException($"This ffmpeg cannot encode {trial.Options.Codec} ({EncodePlanner.Encoder(trial.Options.Codec)} is missing)");
 
-        foreach (var old in Directory.Exists(_workDirectory) ? Directory.GetDirectories(_workDirectory, "trial-*") : [])
-            DeleteQuietly(old);
         var directory = Path.Combine(_workDirectory, trial.Key);
         Directory.CreateDirectory(directory);
 
@@ -695,7 +757,7 @@ public sealed class ReencodeService
         {
             trial.Percent = done++ * 100.0 / steps;
             trial.Step = step;
-            _events.Publish("reencode-trial", new { percent = Math.Round(trial.Percent), step });
+            _events.Publish("reencode-trial", new { trial.ItemId, percent = Math.Round(trial.Percent), step });
         }
 
         // How much the excerpts weigh in the original: video alone, and all tracks together.

@@ -199,6 +199,18 @@ public static class EncodePlanner
     public static string FinalPath(string sourcePath) =>
         Path.Combine(Path.GetDirectoryName(sourcePath) ?? "", Path.GetFileNameWithoutExtension(sourcePath) + OutputExtension(sourcePath));
 
+    public static string LevelTag(QualityLevel quality) => quality switch
+    {
+        QualityLevel.High => "best-quality",
+        QualityLevel.Balanced => "balanced",
+        _ => "smallest",
+    };
+
+    /// <summary>A re-encoded copy that keeps the original beside it, with its quality level in the name.</summary>
+    public static string KeptCopyPath(string sourcePath, QualityLevel quality) =>
+        Path.Combine(Path.GetDirectoryName(sourcePath) ?? "",
+            Path.GetFileNameWithoutExtension(sourcePath) + "." + LevelTag(quality) + OutputExtension(sourcePath));
+
     /// <summary>A re-encoded copy waiting for a decision is not a video of its own.</summary>
     public static bool IsPendingFile(string path) =>
         Path.GetFileNameWithoutExtension(path).EndsWith(PendingMarker, StringComparison.OrdinalIgnoreCase)

@@ -180,10 +180,11 @@ Packaging facts (verified 2026-10; do not "fix" these):
 
 ## Re-encode facts (do not "fix" these)
 
-- **The original is never modified.** An encode writes `name.reencoded.<ext>.part`, renames it to
-  `name.reencoded.<ext>` once complete and as long as the original (`EncodePlanner.DurationMatches`),
-  and only *Keep new* (`ReencodeService.Apply`) deletes the original. Deleting is permanent and
-  asked for explicitly in the UI. A `.reencoded` file found next to a linked video at startup is a
+- **The original is never modified while encoding.** An encode writes `name.reencoded.<ext>.part`,
+  renames it to `name.reencoded.<ext>` once complete and as long as the original
+  (`EncodePlanner.DurationMatches`), then waits for a decision. *Keep new* replaces the original;
+  when *Keep the originals too* is set, the copy is kept as `name.best-quality|balanced|smallest.<ext>`
+  without replacing the linked item. A `.reencoded` file found next to a linked video at startup is a
   pending decision (`AdoptPending`), not a new video (`LibraryService` skips it).
 - **Only the picture is encoded**: `-map 0:V` (capital V: no cover art) + audio, subtitles and
   attachments copied. MP4/M4V stay MP4 (`hvc1` tag, faststart, no attachments); everything else
@@ -209,6 +210,10 @@ Packaging facts (verified 2026-10; do not "fix" these):
   wrong seconds and inflated the estimate about fourfold (verified 2026-11 on real files:
   estimate within ~6 % of the real encode once fixed). The picture
   score is SSIM on those excerpts; its plain-words labels are in `EncodePlanner.QualityLabel`.
+- Trials are cached per file for the app session and shown as clickable, tinted rows; changing codec,
+  speed or maximum height makes a cached trial stale without deleting it. Disk-space warnings are
+  non-blocking and appear only when known free space is below the expected selected size (trial
+  estimate when available, otherwise original size); unknown capacity never produces a warning.
 
 ## Testing conventions
 

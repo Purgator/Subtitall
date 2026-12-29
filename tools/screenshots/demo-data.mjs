@@ -423,6 +423,17 @@ export function syncAll() {
 /** What GET /api/reencode/status returns: ffmpeg installed, a season of Harbor Lights under way. */
 export function reencodeStatus() {
   const season = library.filter((i) => i.fileName.startsWith("Harbor.Lights.S01"));
+  const tested = library.find((i) => i.fileName.includes("Hoshi no Haitatsunin - 13"));
+  const trial = tested ? {
+    itemId: tested.id, fileName: tested.fileName, key: "trial-demo", state: "done", percent: 100,
+    step: "", error: null, originalBytes: tested.sizeBytes, positions: [516, 1290, 2064],
+    levels: [
+      { quality: "high", crf: 20, estimatedBytes: Math.round(tested.sizeBytes * 0.78), gainPercent: 22, ssim: 0.995, label: "Visually identical" },
+      { quality: "balanced", crf: 24, estimatedBytes: Math.round(tested.sizeBytes * 0.61), gainPercent: 39, ssim: 0.991, label: "Visually identical" },
+      { quality: "compact", crf: 28, estimatedBytes: Math.round(tested.sizeBytes * 0.48), gainPercent: 52, ssim: 0.972, label: "Excellent" },
+    ],
+    codec: "hevc", speed: "normal", maxHeight: 0,
+  } : null;
   const job = (item, state, extra = {}) => ({
     itemId: item.id, state, percent: 0, speed: 0, etaSeconds: null, originalBytes: item.sizeBytes, newBytes: 0,
     gainPercent: null, ssim: null, quality: null, error: null, codec: "hevc", level: "balanced", ...extra,
@@ -448,7 +459,22 @@ export function reencodeStatus() {
         job(season[3], "queued"),
         job(season[4], "queued"),
       ],
-      trial: null,
+      trials: trial ? [trial] : [],
     },
   };
+}
+
+/** What POST /api/reencode/preflight returns in the screenshot backend. */
+export function reencodePreflight(items) {
+  const trial = reencodeStatus().state.trials[0];
+  const byId = new Map(library.map((item) => [item.id, item]));
+  const requiredBytes = items.reduce((sum, request) => {
+    const item = byId.get(request.itemId);
+    if (!item) return sum;
+    const estimate = trial?.itemId === item.id
+      ? trial.levels.find((level) => level.quality === request.quality)?.estimatedBytes
+      : null;
+    return sum + (estimate || item.sizeBytes || 0);
+  }, 0);
+  return requiredBytes ? [{ volume: "D:\\", requiredBytes, availableBytes: 100 * GB, isEnough: true, isInsufficient: false, hasUnknownFileSizes: false }] : [];
 }

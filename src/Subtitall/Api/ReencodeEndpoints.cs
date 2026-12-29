@@ -45,8 +45,8 @@ public static class ReencodeEndpoints
             catch (InvalidOperationException ex) { return Results.Conflict(new { message = ex.Message }); }
         });
 
-        api.MapPost("/preflight", (ItemsRequest request, ReencodeService reencode) =>
-            Results.Ok(reencode.Preflight(request.ItemIds ?? [])));
+        api.MapPost("/preflight", (PreflightRequest request, ReencodeService reencode) =>
+            Results.Ok(reencode.Preflight(request.Items ?? [])));
 
         api.MapPost("/start", (StartRequest request, ReencodeService reencode) =>
             Results.Ok(new { queued = reencode.Start(request.ItemIds ?? [], request.Quality) }));
@@ -57,8 +57,8 @@ public static class ReencodeEndpoints
             return Results.NoContent();
         });
 
-        api.MapPost("/apply", (ItemsRequest request, ReencodeService reencode) =>
-            Results.Ok(reencode.Apply(request.ItemIds ?? [])));
+        api.MapPost("/apply", (ApplyRequest request, ReencodeService reencode) =>
+            Results.Ok(reencode.Apply(request.ItemIds ?? [], request.KeepOriginal)));
 
         api.MapPost("/revert", (ItemsRequest request, ReencodeService reencode) =>
             Results.Ok(reencode.Revert(request.ItemIds ?? [])));
@@ -69,9 +69,9 @@ public static class ReencodeEndpoints
                 ? Results.Accepted()
                 : Results.Conflict(new { message = "Wait for the running encodes to finish before testing another file" }));
 
-        api.MapPost("/trial/cancel", (ReencodeService reencode) =>
+        api.MapPost("/trial/cancel", (CancelTrialRequest request, ReencodeService reencode) =>
         {
-            reencode.CancelTrial();
+            reencode.CancelTrial(request.ItemId);
             return Results.NoContent();
         });
 
@@ -94,5 +94,8 @@ public static class ReencodeEndpoints
     public sealed record StartRequest(List<string>? ItemIds, QualityLevel? Quality);
     public sealed record CancelRequest(string? ItemId);
     public sealed record ItemsRequest(List<string>? ItemIds);
+    public sealed record ApplyRequest(List<string>? ItemIds, bool KeepOriginal);
+    public sealed record PreflightRequest(List<ReencodePreflightItem>? Items);
+    public sealed record CancelTrialRequest(string? ItemId);
     public sealed record TrialRequest(string? ItemId);
 }
