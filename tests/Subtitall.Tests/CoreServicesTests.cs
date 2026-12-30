@@ -73,6 +73,28 @@ public class LibraryServiceTests
     }
 
     [Fact]
+    public void AddPaths_keeps_sorted_order_and_Get_tracks_remove_and_clear()
+    {
+        using var dir = new TempDir();
+        dir.CreateFile("z.mkv");
+        dir.CreateFile("a.mkv");
+        dir.CreateFile("m.mkv");
+        var library = new LibraryService();
+
+        var added = library.AddPaths([dir.Path]);
+
+        Assert.Equal(["a.mkv", "m.mkv", "z.mkv"], added.Select(i => i.FileName));
+        Assert.All(added, item => Assert.Same(item, library.Get(item.Id)));
+        Assert.True(library.Remove(added[1].Id));
+        Assert.Null(library.Get(added[1].Id));
+        Assert.Same(added[0], library.Get(added[0].Id));
+
+        library.Clear();
+
+        Assert.All(added, item => Assert.Null(library.Get(item.Id)));
+    }
+
+    [Fact]
     public void RefreshSubtitleStatus_detects_existing_subtitles()
     {
         using var dir = new TempDir();
@@ -85,6 +107,28 @@ public class LibraryServiceTests
 
         Assert.True(item.Subtitles["en"]);
         Assert.False(item.Subtitles["fr"]);
+    }
+
+    [Fact]
+    public void RefreshSubtitleStatus_checks_each_folder_and_only_companion_subtitles()
+    {
+        using var dir = new TempDir();
+        dir.CreateFile(Path.Combine("one", "first.S01E01.mkv"));
+        dir.CreateFile(Path.Combine("one", "first.S01E01.en.srt"));
+        dir.CreateFile(Path.Combine("two", "first.S01E02.mkv"));
+        dir.CreateFile(Path.Combine("two", "first.S01E02.ass"));
+        dir.CreateFile(Path.Combine("two", "first.S01E03.mkv"));
+        dir.CreateFile(Path.Combine("two", "first.S01E03.1080p.en.srt"));
+        var library = new LibraryService();
+        var items = library.AddPaths([dir.Path]);
+
+        library.RefreshSubtitleStatus(["en", "fr"]);
+
+        Assert.True(items.Single(i => i.FileName == "first.S01E01.mkv").Subtitles["en"]);
+        Assert.False(items.Single(i => i.FileName == "first.S01E01.mkv").Subtitles["fr"]);
+        Assert.True(items.Single(i => i.FileName == "first.S01E02.mkv").Subtitles["en"]);
+        Assert.True(items.Single(i => i.FileName == "first.S01E02.mkv").Subtitles["fr"]);
+        Assert.False(items.Single(i => i.FileName == "first.S01E03.mkv").Subtitles["en"]);
     }
 }
 

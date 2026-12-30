@@ -123,27 +123,41 @@ function activeProviders() {
 
 // ---------- Data loading -----------------------------------------------------------
 
+let librarySignature = null;
+let libraryLoadPromise = null;
+
 async function loadLibrary() {
-  state.items = await get("/api/library");
-  // Don't nuke the Settings form (and any unsaved input) over a library change —
-  // that view doesn't display library data anyway.
-  if (state.view === "settings") renderTopbar();
-  else render();
+  if (libraryLoadPromise) return libraryLoadPromise;
+  const load = (async () => {
+    const items = await get("/api/library");
+    const signature = JSON.stringify(items);
+    if (signature === librarySignature) return;
+    librarySignature = signature;
+    state.items = items;
+    // Don't nuke the Settings form (and any unsaved input) over a library change —
+    // that view doesn't display library data anyway.
+    if (state.view === "settings") renderTopbar();
+    else render();
+  })();
+  libraryLoadPromise = load;
+  try {
+    await load;
+  } finally {
+    if (libraryLoadPromise === load) libraryLoadPromise = null;
+  }
 }
 
 const loadLibraryDebounced = debounce(() => loadLibrary().catch(console.error), 250);
 const loadProposalsDebounced = debounce(() => loadProposals().catch(console.error), 400);
 
 async function loadAll() {
-  const [meta, settings, items, providerStatus, update] = await Promise.all([
+  const [meta, settings, items] = await Promise.all([
     get("/api/meta"), get("/api/settings"), get("/api/library"),
-    get("/api/providers/status").catch(() => null), get("/api/update/status").catch(() => null),
   ]);
   state.meta = meta;
   state.settings = settings;
   state.items = items;
-  state.providerStatus = providerStatus;
-  state.update = update;
+  librarySignature = JSON.stringify(items);
 }
 
 // ---------- Server-sent events -------------------------------------------------------
@@ -188,7 +202,6 @@ function connectEvents() {
         // And for what the Sync tab knows about each video's subtitles.
         if (type === "library-changed") {
           if (state.view === "sync") loadSyncAllDebounced();
-          else if (!Object.keys(state.sync.busy).length) state.sync.all = null;
         }
         // Same for what the Re-encode tab knows about each file.
         if (type === "library-changed" && state.reencode.files !== null) {
@@ -687,7 +700,11 @@ function nameSourceBadge(item) {
 
 // The blocks the server sorted the files into: one per show (whatever name each file uses for
 // it) or movie series, each show split into season blocks (same folder, same name pattern).
+let cachedMediaGroupsItems = null;
+let cachedMediaGroups = null;
+
 function mediaGroups(items = state.items) {
+  if (items === cachedMediaGroupsItems) return cachedMediaGroups;
   const groups = new Map();
   for (const item of items) {
     const g = item.group || { key: "other", kind: "other", name: "Other files", block: null };
@@ -699,7 +716,9 @@ function mediaGroups(items = state.items) {
       group.blocks.get(g.block).items.push(item);
     }
   }
-  return [...groups.values()].map((g) => ({ ...g, blocks: [...g.blocks.values()] }));
+  cachedMediaGroupsItems = items;
+  cachedMediaGroups = [...groups.values()].map((g) => ({ ...g, blocks: [...g.blocks.values()] }));
+  return cachedMediaGroups;
 }
 
 // The group a file is in right now (its key changes when the user picks another show).
@@ -1925,10 +1944,22 @@ function applyReencodeState(s) {
   r.trials = Object.fromEntries((s.trials || []).map((t) => [t.itemId, t]));
 }
 
+let reencodeStatusPromise = null;
+
 async function loadReencodeStatus() {
-  const status = await get("/api/reencode/status");
-  state.reencode.ffmpeg = status.ffmpeg;
-  applyReencodeState(status.state);
+  if (reencodeStatusPromise) return reencodeStatusPromise;
+  const load = (async () => {
+    const status = await get("/api/reencode/status");
+    state.reencode.ffmpeg = status.ffmpeg;
+    applyReencodeState(status.state);
+    state.reencode.statusError = null;
+  })();
+  reencodeStatusPromise = load;
+  try {
+    await load;
+  } finally {
+    if (reencodeStatusPromise === load) reencodeStatusPromise = null;
+  }
 }
 
 // Guards against an older analysis landing after a newer one.
@@ -3259,8 +3290,9 @@ function setupNavigation() {
     tab.onclick = () => {
       state.view = tab.dataset.view;
       // The folder may have changed since the last visit (a subtitle downloaded, one removed).
-      if (state.view === "sync") Object.assign(state.sync, { all: null, error: null, started: {} });
+      if (state.view === "sync") Object.assign(state.sync, { error: null, started: {} });
       render();
+      if (state.view === "sync" && state.sync.all !== null) loadSyncAll().catch(console.error);
     };
   });
 }
@@ -3273,7 +3305,18 @@ function setupNavigation() {
   } catch (err) {
     toast(`Failed to load: ${err.message}`, "err");
   }
-  await loadReencodeStatus().catch(() => { /* asked again when the tab opens */ });
   connectEvents();
   render();
+  loadProviderStatus();
+  get("/api/update/status").then((update) => {
+    state.update = update;
+    renderTopbar();
+  }).catch(() => { /* backend will report status over the event stream */ });
+  loadReencodeStatus().then(() => {
+    if (state.view === "reencode" || state.view === "sync") render();
+    else renderTopbar();
+  }).catch((err) => {
+    state.reencode.statusError = err.message;
+    if (state.view === "reencode" || state.view === "sync") render();
+  });
 })();

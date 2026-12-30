@@ -47,6 +47,19 @@ public static partial class SubtitleNaming
         return false;
     }
 
+    /// <summary>Checks companion subtitles against the names already listed for the video's folder.</summary>
+    public static bool HasSubtitle(string videoPath, string languageCode, IReadOnlySet<string> subtitleFileNames)
+    {
+        var baseName = Path.GetFileNameWithoutExtension(videoPath);
+        foreach (var ext in SubtitleExtensions)
+        {
+            if (subtitleFileNames.Contains($"{baseName}.{languageCode}{ext}")
+                || subtitleFileNames.Contains(baseName + ext))
+                return true;
+        }
+        return false;
+    }
+
     /// <summary>All existing subtitle files belonging to this video (used when renaming).</summary>
     public static IEnumerable<string> FindCompanionFiles(string videoPath)
     {

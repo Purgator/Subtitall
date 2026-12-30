@@ -40,10 +40,13 @@ public sealed class MediaDetectionService(
         });
     }
 
+    /// <summary>Detects only files that have not yet been resolved, without blocking the caller.</summary>
+    public void QueueMissing(IEnumerable<MediaItem> items) => Queue(items.Where(NeedsDetection));
+
     /// <summary>Makes sure every given item has been through detection (runs it if not).</summary>
     public async Task EnsureAsync(IReadOnlyList<MediaItem> items, CancellationToken ct)
     {
-        var pending = items.Where(i => (i.Parsed.IsEpisode && i.Detection is null) || NeedsMovieDetection(i) || NeedsHashLookup(i)).ToList();
+        var pending = items.Where(NeedsDetection).ToList();
         if (pending.Count > 0)
             await RunAsync(pending, ct);
     }
@@ -66,19 +69,25 @@ public sealed class MediaDetectionService(
             if (await IdentifyByHashAsync(items.Where(NeedsHashLookup).ToList(), ct))
                 events.Publish("library-changed");
 
+            var all = library.GetAll();
+            var episodesByTitle = all
+                .Where(i => i.Parsed.IsEpisode)
+                .GroupBy(i => i.Parsed.Title.Trim(), StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.OrdinalIgnoreCase);
+            var moviesByTitle = all
+                .Where(IsMovieCandidate)
+                .GroupBy(i => i.Parsed.Title.Trim(), StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.OrdinalIgnoreCase);
+
             var titles = items
                 .Where(i => i.Parsed.IsEpisode)
                 .Select(i => i.Parsed.Title.Trim())
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToList();
-            var all = library.GetAll();
             foreach (var title in titles)
             {
                 ct.ThrowIfCancellationRequested();
-                var group = all
-                    .Where(i => i.Parsed.IsEpisode && string.Equals(i.Parsed.Title.Trim(), title, StringComparison.OrdinalIgnoreCase))
-                    .ToList();
-                if (group.Count == 0)
+                if (!episodesByTitle.TryGetValue(title, out var group))
                     continue;
                 await DetectGroupAsync(title, group, ct);
                 events.Publish("library-changed");
@@ -92,11 +101,7 @@ public sealed class MediaDetectionService(
             foreach (var title in movieTitles)
             {
                 ct.ThrowIfCancellationRequested();
-                var group = all
-                    .Where(IsMovieCandidate)
-                    .Where(i => string.Equals(i.Parsed.Title.Trim(), title, StringComparison.OrdinalIgnoreCase))
-                    .ToList();
-                if (group.Count == 0)
+                if (!moviesByTitle.TryGetValue(title, out var group))
                     continue;
                 await DetectMovieGroupAsync(title, group, ct);
                 events.Publish("library-changed");
@@ -110,6 +115,9 @@ public sealed class MediaDetectionService(
 
     private static bool NeedsHashLookup(MediaItem item) =>
         item.IsUnidentified && !item.HashLookupDone && item.NameSource != NameSource.User;
+
+    private bool NeedsDetection(MediaItem item) =>
+        (item.Parsed.IsEpisode && item.Detection is null) || NeedsMovieDetection(item) || NeedsHashLookup(item);
 
     private bool NeedsMovieDetection(MediaItem item) => IsMovieCandidate(item) && item.Movie is null;
 

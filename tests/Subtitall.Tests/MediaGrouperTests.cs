@@ -111,6 +111,21 @@ public class MediaGrouperTests
         Assert.Equal(name, group.Name);
     }
 
+    [Fact]
+    public void Movie_series_with_differently_cased_first_word_are_grouped()
+    {
+        using var dir = new TempDir();
+        var library = new LibraryService();
+        Add(library, dir,
+            "Harry.Potter.and.the.Philosophers.Stone.2001.mkv",
+            "harry.Potter.and.the.Chamber.of.Secrets.2002.mkv");
+
+        var group = Assert.Single(MediaGrouper.Group(library.GetAll()));
+
+        Assert.Equal(MediaGroupKind.MovieSeries, group.Kind);
+        Assert.Equal(2, group.Items.Count);
+    }
+
     [Theory]
     [InlineData("Star.Wars.1977.mkv", "Star.Trek.2009.mkv")]
     [InlineData("The.Last.Samurai.2003.mkv", "The.Last.Emperor.1987.mkv")]

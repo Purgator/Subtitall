@@ -40,7 +40,7 @@ public static class Endpoints
             library.RefreshSubtitleStatus(settings.Current.Languages);
             events.Publish("library-changed");
             detection.Queue(added);
-            return Results.Ok(new { added = added.Count, items = ToDtos(library) });
+            return Results.Ok(new { added = added.Count });
         });
 
         api.MapPost("/library/browse", async (
@@ -76,7 +76,7 @@ public static class Endpoints
                 events.Publish("library-changed");
                 detection.Queue(addedItems);
             }
-            return Results.Ok(new { added = addedItems.Count, items = ToDtos(library) });
+            return Results.Ok(new { added = addedItems.Count });
         });
 
         // ---- Detection (which show / which season a file is) -----------------
@@ -201,10 +201,10 @@ public static class Endpoints
 
         // ---- Shows (detected in the library) ---------------------------------
         // Every show the linked files were matched to, with how much of it they cover.
-        api.MapGet("/shows", async (LibraryService library, MediaDetectionService detection, CancellationToken ct) =>
+        api.MapGet("/shows", (LibraryService library, MediaDetectionService detection) =>
         {
             var items = library.GetAll();
-            await detection.EnsureAsync(items, ct);
+            detection.QueueMissing(items);
             var today = DateOnly.FromDateTime(DateTime.Today);
             var shows = items
                 .Where(i => i.Detection?.Show is not null)
@@ -243,7 +243,7 @@ public static class Endpoints
             MediaDetectionService detection, CancellationToken ct) =>
         {
             var items = library.GetAll();
-            await detection.EnsureAsync(items, ct);
+            detection.QueueMissing(items);
             var linked = items
                 .Where(i => i.Detection?.Show is { } s && s.Show.Source == source && s.Show.Id == id)
                 .ToList();

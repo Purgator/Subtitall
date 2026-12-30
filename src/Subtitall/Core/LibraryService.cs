@@ -7,38 +7,66 @@ public sealed class LibraryService
 {
     private readonly Lock _lock = new();
     private readonly Dictionary<string, MediaItem> _byPath = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, MediaItem> _byId = new(StringComparer.Ordinal);
     private readonly List<MediaItem> _ordered = [];
     private int _nextId;
+    private int _generation;
 
     /// <summary>Adds video files and/or folders (scanned recursively). Returns newly added items.</summary>
     public IReadOnlyList<MediaItem> AddPaths(IEnumerable<string> paths)
     {
-        var added = new List<MediaItem>();
+        HashSet<string> knownPaths;
+        int generation;
         lock (_lock)
         {
-            foreach (var path in ExpandToVideoFiles(paths))
+            knownPaths = _byPath.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
+            generation = _generation;
+        }
+
+        var candidates = ExpandToVideoFiles(paths)
+            .Select(file =>
             {
-                var fullPath = Path.GetFullPath(path);
-                if (_byPath.ContainsKey(fullPath))
-                    continue;
-
+                var fullPath = Path.GetFullPath(file.FullName);
                 long size = 0;
-                try { size = new FileInfo(fullPath).Length; } catch (IOException) { }
+                try { size = file.Length; }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+                return (Path: fullPath, Size: size);
+            })
+            .Where(file => !knownPaths.Contains(file.Path)
+                && !IsSampleFile(file.Path, file.Size)
+                && !Reencode.EncodePlanner.IsPendingFile(file.Path))
+            .DistinctBy(file => file.Path, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
 
-                if (IsSampleFile(fullPath, size) || Reencode.EncodePlanner.IsPendingFile(fullPath))
+        var readings = new MediaReading[candidates.Length];
+        Parallel.For(0, candidates.Length, i => readings[i] = MediaNameReader.Read(candidates[i].Path));
+
+        var added = new List<MediaItem>(candidates.Length);
+        lock (_lock)
+        {
+            if (generation != _generation)
+                return added;
+
+            for (var i = 0; i < candidates.Length; i++)
+            {
+                var candidate = candidates[i];
+                if (_byPath.ContainsKey(candidate.Path))
                     continue;
 
-                var reading = MediaNameReader.Read(fullPath);
+                var reading = readings[i];
+                var id = (++_nextId).ToString();
                 var item = new MediaItem
                 {
-                    Id = (++_nextId).ToString(),
-                    Path = fullPath,
+                    Id = id,
+                    Path = candidate.Path,
                     Parsed = reading.Parsed,
                     NameSource = reading.Source,
                     SourceName = reading.Name,
-                    SizeBytes = size,
+                    SizeBytes = candidate.Size,
                 };
-                _byPath[fullPath] = item;
+                _byPath[candidate.Path] = item;
+                _byId[id] = item;
                 _ordered.Add(item);
                 added.Add(item);
             }
@@ -53,15 +81,14 @@ public sealed class LibraryService
 
     public MediaItem? Get(string id)
     {
-        lock (_lock) return _ordered.FirstOrDefault(i => i.Id == id);
+        lock (_lock) return _byId.GetValueOrDefault(id);
     }
 
     public bool Remove(string id)
     {
         lock (_lock)
         {
-            var item = _ordered.FirstOrDefault(i => i.Id == id);
-            if (item is null)
+            if (!_byId.Remove(id, out var item))
                 return false;
             _ordered.Remove(item);
             _byPath.Remove(item.Path);
@@ -73,8 +100,10 @@ public sealed class LibraryService
     {
         lock (_lock)
         {
+            _generation++;
             _ordered.Clear();
             _byPath.Clear();
+            _byId.Clear();
         }
     }
 
@@ -131,16 +160,32 @@ public sealed class LibraryService
     /// <summary>Re-checks which subtitle files exist on disk for the given languages.</summary>
     public void RefreshSubtitleStatus(IReadOnlyList<string> languages)
     {
-        foreach (var item in GetAll())
+        var comparer = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+            ? StringComparer.OrdinalIgnoreCase
+            : StringComparer.Ordinal;
+        foreach (var folder in GetAll().GroupBy(item => Path.GetDirectoryName(item.Path) ?? "", comparer))
         {
-            var status = new Dictionary<string, bool>();
-            foreach (var lang in languages)
-                status[lang] = SubtitleNaming.HasSubtitle(item.Path, lang);
-            item.Subtitles = status;
+            var subtitles = new HashSet<string>(comparer);
+            try
+            {
+                foreach (var path in Directory.EnumerateFiles(folder.Key))
+                    if (SubtitleNaming.SubtitleExtensions.Contains(Path.GetExtension(path), comparer))
+                        subtitles.Add(Path.GetFileName(path));
+            }
+            catch (IOException) { subtitles.Clear(); }
+            catch (UnauthorizedAccessException) { subtitles.Clear(); }
+
+            foreach (var item in folder)
+            {
+                var status = new Dictionary<string, bool>();
+                foreach (var lang in languages)
+                    status[lang] = SubtitleNaming.HasSubtitle(item.Path, lang, subtitles);
+                item.Subtitles = status;
+            }
         }
     }
 
-    private static IEnumerable<string> ExpandToVideoFiles(IEnumerable<string> paths)
+    private static IEnumerable<FileInfo> ExpandToVideoFiles(IEnumerable<string> paths)
     {
         var options = new EnumerationOptions
         {
@@ -155,12 +200,12 @@ public sealed class LibraryService
             {
                 // Materialize inside the try — the enumeration is lazy, so exceptions
                 // surface at iteration time, not at EnumerateFiles().
-                List<string> files;
+                List<FileInfo> files;
                 try
                 {
-                    files = Directory.EnumerateFiles(path, "*", options)
-                        .Where(FilenameParser.IsVideoFile)
-                        .Order(StringComparer.OrdinalIgnoreCase)
+                    files = new DirectoryInfo(path).EnumerateFiles("*", options)
+                        .Where(file => FilenameParser.IsVideoFile(file.FullName))
+                        .OrderBy(file => file.FullName, StringComparer.OrdinalIgnoreCase)
                         .ToList();
                 }
                 catch (IOException) { continue; }
@@ -171,7 +216,7 @@ public sealed class LibraryService
             }
             else if (File.Exists(path) && FilenameParser.IsVideoFile(path))
             {
-                yield return path;
+                yield return new FileInfo(path);
             }
         }
     }

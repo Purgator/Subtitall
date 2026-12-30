@@ -4,6 +4,8 @@
     <TargetFramework>net10.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <PublishReadyToRun>true</PublishReadyToRun>
     <Version>0.13.0</Version>
     <Title>Subtitall</Title>
     <Authors>Purgator</Authors>

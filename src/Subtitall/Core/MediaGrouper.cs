@@ -105,13 +105,21 @@ public static class MediaGrouper
         var parent = Enumerable.Range(0, movies.Count).ToArray();
         int Find(int i) => parent[i] == i ? i : parent[i] = Find(parent[i]);
 
-        for (var a = 0; a < movies.Count; a++)
+        var buckets = Enumerable.Range(0, movies.Count)
+            .GroupBy(i => words[i].FirstOrDefault() ?? "", StringComparer.OrdinalIgnoreCase);
+        foreach (var bucket in buckets)
         {
-            for (var b = a + 1; b < movies.Count; b++)
+            var indexes = bucket.ToList();
+            for (var a = 0; a < indexes.Count; a++)
             {
-                var common = CommonPrefix(words[a], words[b]);
-                if (IsSeriesPrefix(words[a], words[b], common))
-                    parent[Find(b)] = Find(a);
+                for (var b = a + 1; b < indexes.Count; b++)
+                {
+                    var first = indexes[a];
+                    var second = indexes[b];
+                    var common = CommonPrefix(words[first], words[second]);
+                    if (IsSeriesPrefix(words[first], words[second], common))
+                        parent[Find(second)] = Find(first);
+                }
             }
         }
 
