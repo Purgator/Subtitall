@@ -36,6 +36,7 @@ const state = {
   items: [],
   searching: false,
   progress: { done: 0, total: 0 },
+  groupExpansion: { files: {}, rename: {}, reencode: {}, sync: {} },
   langState: {},          // itemId -> { lang: "searching" | "failed:<msg>" }
   sources: {},            // itemId -> { lang: [{provider, status, found, detail}] } from the last search
   providerStatus: null,   // /api/providers/status
@@ -396,6 +397,40 @@ function renderMain() {
   else renderSettingsView(main);
 }
 
+function groupExpanded(view, key) {
+  return state.groupExpansion[view][key] !== false;
+}
+
+function groupDisclosureHtml(view, key, name = "group") {
+  const expanded = groupExpanded(view, key);
+  return `<button type="button" class="group-disclosure" data-group-toggle="${esc(key)}" aria-expanded="${expanded}" aria-label="${expanded ? "Collapse" : "Expand"} ${esc(name)}" title="${expanded ? "Collapse" : "Expand"} ${esc(name)}">${expanded ? "▾" : "▸"}</button>`;
+}
+
+function groupToolsHtml() {
+  return `<div class="group-tools" aria-label="Group display controls">
+    <span class="hint-text">Groups</span>
+    <button type="button" class="btn small secondary" data-group-action="expand">Expand all</button>
+    <button type="button" class="btn small secondary" data-group-action="collapse">Collapse all</button>
+  </div>`;
+}
+
+function bindGroupControls(main, view) {
+  main.querySelectorAll("[data-group-toggle]").forEach((button) => {
+    button.onclick = () => {
+      const key = button.dataset.groupToggle;
+      state.groupExpansion[view][key] = !groupExpanded(view, key);
+      render();
+    };
+  });
+  main.querySelectorAll("[data-group-action]").forEach((button) => {
+    button.onclick = () => {
+      const expanded = button.dataset.groupAction === "expand";
+      for (const group of mediaGroups()) state.groupExpansion[view][group.key] = expanded;
+      render();
+    };
+  });
+}
+
 // ---------- Files view --------------------------------------------------------------
 
 async function browse(mode) {
@@ -443,6 +478,7 @@ function renderFilesView(main) {
       <button class="btn secondary danger" id="clear-list">Clear</button>
       <span class="hint-text">${state.items.length} video${state.items.length > 1 ? "s" : ""} · languages: <b>${esc(languages.join(", "))}</b></span>
       <div class="grow"></div>
+      ${groupToolsHtml()}
       ${providers.length === 0
         ? `<span class="warn-text">No subtitle provider configured — <span class="linkish" id="goto-settings">open Settings</span></span>`
         : `<span class="hint-text" id="sources-line">${sourcesLineHtml()}</span>
@@ -460,7 +496,7 @@ function renderFilesView(main) {
           <th class="col-size">Size</th>
           <th class="col-actions"></th>
         </tr></thead>
-        <tbody>${mediaGroups().map((group) => fileGroupRowHtml(group) + group.items.map(renderFileRowHtml).join("")).join("")}</tbody>
+        <tbody>${mediaGroups().map((group) => fileGroupRowHtml(group) + (groupExpanded("files", group.key) ? group.items.map(renderFileRowHtml).join("") : "")).join("")}</tbody>
       </table>
     </div>`;
 
@@ -474,6 +510,7 @@ function renderFilesView(main) {
   const cancelBtn = main.querySelector("#cancel-search");
   if (cancelBtn) cancelBtn.onclick = () => post("/api/subtitles/cancel");
   bindFileRowActions(main);
+  bindGroupControls(main, "files");
 }
 
 function fileGroupRowHtml(group) {
@@ -482,7 +519,7 @@ function fileGroupRowHtml(group) {
   if (group.kind === "show") detail += ` · ${esc(seasonsLabel(group.items))}`;
   else if (group.kind === "title") { name = `“${name}”`; detail += " · show not known yet"; }
   else if (group.kind === "movieSeries") detail = `${group.items.length} movies`;
-  return `<tr class="group-row"><td colspan="5"><b>${name}</b> <span class="hint-text">· ${detail}</span></td></tr>`;
+  return `<tr class="group-row"><td colspan="5"><div class="file-group-heading">${groupDisclosureHtml("files", group.key, group.name)}<b>${name}</b> <span class="hint-text">· ${detail}</span></div></td></tr>`;
 }
 
 function renderFileRowHtml(item) {
@@ -1200,6 +1237,37 @@ async function loadProposals() {
   if (state.view === "rename") render();
 }
 
+function syncRenameSelectionControls(main) {
+  if (!state.proposals) return;
+  main.querySelectorAll("[data-check]").forEach((checkbox) => {
+    const proposal = state.proposals.find((item) => item.itemId === checkbox.dataset.check);
+    checkbox.checked = !!proposal?.canApply && !!state.proposalChecks[checkbox.dataset.check];
+  });
+  const sync = (checkbox, proposals) => {
+    if (!checkbox) return;
+    const applicable = proposals.filter((proposal) => proposal.canApply);
+    const selected = applicable.filter((proposal) => state.proposalChecks[proposal.itemId]).length;
+    checkbox.checked = applicable.length > 0 && selected === applicable.length;
+    checkbox.indeterminate = selected > 0 && selected < applicable.length;
+    checkbox.disabled = applicable.length === 0 || state.renameBusy;
+  };
+  sync(main.querySelector("#rename-select-all"), state.proposals);
+  main.querySelectorAll("[data-rename-group-check]").forEach((checkbox) => {
+    const group = mediaGroups().find((item) => item.key === checkbox.dataset.renameGroupCheck);
+    const ids = new Set(group?.items.map((item) => item.id) || []);
+    sync(checkbox, state.proposals.filter((proposal) => ids.has(proposal.itemId)));
+  });
+  const applicable = state.proposals.filter((proposal) => proposal.canApply);
+  const selected = applicable.filter((proposal) => state.proposalChecks[proposal.itemId]).length;
+  const summary = main.querySelector("#rename-selection-summary");
+  if (summary) summary.textContent = `${selected} of ${applicable.length} selectable`;
+  const apply = main.querySelector("#apply-renames");
+  if (apply) {
+    apply.disabled = selected === 0 || state.renameBusy;
+    apply.textContent = `Rename ${selected} file${selected === 1 ? "" : "s"}`;
+  }
+}
+
 function renderRenameView(main) {
   if (!state.items.length) {
     main.innerHTML = `<div class="dropzone"><div class="title">Nothing to rename yet</div><div>Add some episodes in the Files tab first.</div></div>`;
@@ -1217,12 +1285,17 @@ function renderRenameView(main) {
     <div class="actionbar">
       <span class="hint-text">TV episodes match against show data; movies match against TMDB. Pick a different match where needed.</span>
       <div class="grow"></div>
+      <label class="rename-select-all"><input type="checkbox" id="rename-select-all" aria-label="Select all applicable files"> Select all</label>
+      <span class="hint-text" id="rename-selection-summary"></span>
+      ${groupToolsHtml()}
       <button class="btn secondary" id="redetect" ${state.renameBusy ? "disabled" : ""}>Detect again</button>
       <button class="btn" id="apply-renames" ${applicable.length && !state.renameBusy ? "" : "disabled"}>
         ${state.renameBusy ? "Renaming…" : `Rename ${applicable.length} file${applicable.length === 1 ? "" : "s"}`}
       </button>
     </div>
     ${mediaGroups().map((group) => renderRenameGroupHtml(group, byItem)).join("")}`;
+
+  bindGroupControls(main, "rename");
 
   main.querySelectorAll(".rename-group").forEach((card) => {
     if (card.dataset.item) bindShowPicker(card, card.dataset.item, () => loadProposals());
@@ -1234,12 +1307,23 @@ function renderRenameView(main) {
   main.querySelectorAll("[data-check]").forEach((box) => {
     box.onchange = () => {
       state.proposalChecks[box.dataset.check] = box.checked;
-      const count = state.proposals.filter((p) => state.proposalChecks[p.itemId] && p.canApply).length;
-      const btn = main.querySelector("#apply-renames");
-      btn.disabled = count === 0 || state.renameBusy;
-      btn.textContent = `Rename ${count} file${count === 1 ? "" : "s"}`;
+      syncRenameSelectionControls(main);
     };
   });
+
+  const setApplicable = (proposals, checked) => {
+    for (const proposal of proposals) if (proposal.canApply) state.proposalChecks[proposal.itemId] = checked;
+    syncRenameSelectionControls(main);
+  };
+  main.querySelector("#rename-select-all").onchange = (e) => setApplicable(state.proposals, e.target.checked);
+  main.querySelectorAll("[data-rename-group-check]").forEach((checkbox) => {
+    checkbox.onchange = (e) => {
+      const group = mediaGroups().find((item) => item.key === e.target.dataset.renameGroupCheck);
+      const ids = new Set(group?.items.map((item) => item.id) || []);
+      setApplicable(state.proposals.filter((proposal) => ids.has(proposal.itemId)), e.target.checked);
+    };
+  });
+  syncRenameSelectionControls(main);
 
   main.querySelector("#redetect").onclick = async () => {
     state.renameBusy = true;
@@ -1356,11 +1440,15 @@ function renderRenameGroupHtml(group, byItem) {
 
   return `
     <div class="card rename-group" data-item="${episodes ? esc(first.id) : ""}">
+      <div class="rename-group-tools">
+        <label class="re-group-select"><input type="checkbox" data-rename-group-check="${esc(group.key)}" aria-label="Select all applicable files in ${esc(group.name)}"> Select group</label>
+        ${groupDisclosureHtml("rename", group.key)}
+      </div>
       ${head}
-      <table class="rename-table">
+      ${groupExpanded("rename", group.key) ? `<table class="rename-table">
         <thead><tr><th class="col-check"></th><th>Current name</th><th class="arrow"></th><th>New name</th></tr></thead>
         <tbody>${rows}</tbody>
-      </table>
+      </table>` : ""}
     </div>`;
 }
 
@@ -2408,12 +2496,12 @@ function reGroupHtml(group) {
           <div class="name">${name}</div>
           <div class="sub" data-re-summary>${esc(reGroupSummary(group))}</div>
         </div>
-        <span class="re-group-actions">${reGroupActionsHtml(group)}</span>
+        <span class="re-group-actions">${reGroupActionsHtml(group)}${groupDisclosureHtml("reencode", group.key, group.name)}</span>
       </div>
-      <table class="file-table re-table">
+      ${groupExpanded("reencode", group.key) ? `<table class="file-table re-table">
         <thead><tr><th class="col-check"></th><th>File</th><th class="col-video">Video</th><th class="col-size">Size</th><th class="col-status">Re-encoding</th></tr></thead>
         <tbody>${group.items.map((item) => reRowHtml(item, group.key)).join("")}</tbody>
-      </table>
+      </table>` : ""}
     </div>`;
 }
 
@@ -2451,6 +2539,7 @@ function reSelectionBarHtml() {
     <div class="actionbar re-selection-bar">
       <label><input type="checkbox" id="re-select-all" aria-label="Select all videos"> Select all videos</label>
       <span class="hint-text" id="re-selection-summary">${reSelectionSummaryHtml()}</span>
+      ${groupToolsHtml()}
       <span class="grow"></span>
       <button class="btn" data-re="start-selected" ${selectedReencodeItems().length ? "" : "disabled"}>Re-encode selected</button>
     </div>`;
@@ -2534,6 +2623,7 @@ function renderReencodeView(main) {
 
   const activeJobs = Object.values(r.jobs).some((job) => ["queued", "encoding", "checking"].includes(job.state));
   main.innerHTML = `${reOptionsHtml()}${reSelectionBarHtml()}${activeJobs ? `<div id="re-queue-summary" class="re-banner re-queue-summary" role="region" aria-label="Re-encode queue progress">${reQueueSummaryContent()}</div>` : ""}${reTotalsHtml()}${mediaGroups().map(reGroupHtml).join("")}`;
+  bindGroupControls(main, "reencode");
 
   const change = (id, key, convert = (v) => v) => {
     const el = main.querySelector(id);
@@ -3043,12 +3133,12 @@ function syncGroupHtml(group) {
           <div class="name">${name}</div>
           <div class="sub">${esc(syncGroupSummary(group))}</div>
         </div>
-        <span class="re-group-actions">${syncGroupActionsHtml(group)}</span>
+        <span class="re-group-actions">${syncGroupActionsHtml(group)}${groupDisclosureHtml("sync", group.key, group.name)}</span>
       </div>
-      <table class="file-table re-table">
+      ${groupExpanded("sync", group.key) ? `<table class="file-table re-table">
         <thead><tr><th>File</th><th class="col-langs">Subtitles</th><th class="col-status">Sync</th></tr></thead>
         <tbody>${group.items.map(syncVideoRowHtml).join("")}</tbody>
-      </table>
+      </table>` : ""}
     </div>`;
 }
 
@@ -3207,6 +3297,7 @@ function renderSyncView(main) {
       <span class="hint-text">Listens to each video's audio, then checks its subtitles against the speech. Open a video to see them one by one.</span>
       <div class="grow"></div>
       <span class="hint-text" title="${esc(r.ffmpeg.path)}">ffmpeg ${esc(r.ffmpeg.version)}</span>
+      ${groupToolsHtml()}
       ${anyBusy ? `<button class="btn small secondary danger" data-sync="stop-all">Stop everything</button>` : ""}
       ${todo.length ? `<button class="btn small" data-sync="check-all">Check ${todo.length === state.items.length ? "all videos" : plural(todo.length, "video")}</button>` : ""}
     </div>
@@ -3216,6 +3307,7 @@ function renderSyncView(main) {
     </details>
     ${s.error ? `<div class="re-banner warn">${esc(s.error)}</div>` : ""}
     ${mediaGroups().map(syncGroupHtml).join("")}`;
+  bindGroupControls(main, "sync");
 
   main.onchange = (e) => {
     if (e.target.id === "sync-audio")

@@ -10,6 +10,7 @@
 // Needs Node 22+ and Chrome or Edge (set CHROME_PATH if it is not in a standard location).
 // No npm dependencies. Dev tool only: it is not part of the solution nor of the published app.
 
+import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { existsSync } from "node:fs";
@@ -22,6 +23,7 @@ import * as demo from "./demo-data.mjs";
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const wwwroot = join(repo, "src/Subtitall/wwwroot");
 const outDir = join(repo, "docs");
+const runTests = process.argv.includes("--test");
 
 // The Electron window is 1280x840 with its title bar; the page itself gets about this much.
 const WINDOW = { width: 1280, height: 800 };
@@ -213,6 +215,68 @@ async function openPage(port) {
   return { send, evaluate, waitFor, errors, close: () => socket.close() };
 }
 
+async function verifyGroupedControls(page) {
+  const views = [
+    { tab: "files", rows: ".file-table tbody tr[data-row]", group: ".group-row .group-disclosure" },
+    { tab: "rename", rows: "input[data-check]", group: ".rename-group-tools .group-disclosure" },
+    { tab: "reencode", rows: "tr[data-re-row]", group: "[data-re-group] .group-disclosure" },
+    { tab: "sync", rows: "tr.sync-vrow", group: "[data-sync-group] .group-disclosure" },
+  ];
+  const navigate = async (tab) => {
+    await page.evaluate(`document.querySelector('.tab[data-view="${tab}"]').click()`);
+    await page.waitFor(`document.querySelectorAll('${views.find((view) => view.tab === tab).group}').length > 0`, `${tab} groups`);
+  };
+  const check = async (expression, message) => assert.equal(await page.evaluate(expression), true, message);
+
+  for (const view of views) {
+    await navigate(view.tab);
+    await page.waitFor(`document.querySelectorAll('${view.rows}').length === ${demo.library.length}`, `${view.tab} rows`);
+    await page.evaluate(`document.querySelector('[data-group-action="collapse"]').click()`);
+    await page.waitFor(`document.querySelectorAll('${view.rows}').length === 0`, `${view.tab} collapse all`);
+    await page.evaluate(`document.querySelector('[data-group-action="expand"]').click()`);
+    await page.waitFor(`document.querySelectorAll('${view.rows}').length === ${demo.library.length}`, `${view.tab} expand all`);
+
+    const key = await page.evaluate(`document.querySelector('${view.group}').dataset.groupToggle`);
+    const groupSize = demo.library.filter((item) => item.group.key === key).length;
+    await page.evaluate(`([...document.querySelectorAll('${view.group}')].find((button) => button.dataset.groupToggle === ${JSON.stringify(key)})).click()`);
+    await page.waitFor(`document.querySelectorAll('${view.rows}').length === ${demo.library.length - groupSize}`, `${view.tab} group collapse`);
+    await check(`([...document.querySelectorAll('.group-disclosure')].find((button) => button.dataset.groupToggle === ${JSON.stringify(key)})).getAttribute('aria-expanded') === 'false'`, `${view.tab} group disclosure state`);
+
+    const next = views[(views.indexOf(view) + 1) % views.length].tab;
+    await navigate(next);
+    await navigate(view.tab);
+    await page.waitFor(`document.querySelectorAll('${view.rows}').length === ${demo.library.length - groupSize}`, `${view.tab} collapse state after redraw`);
+    await check(`([...document.querySelectorAll('.group-disclosure')].find((button) => button.dataset.groupToggle === ${JSON.stringify(key)})).getAttribute('aria-expanded') === 'false'`, `${view.tab} expansion state persists across redraw`);
+    await page.evaluate(`([...document.querySelectorAll('.group-disclosure')].find((button) => button.dataset.groupToggle === ${JSON.stringify(key)})).click()`);
+    await page.waitFor(`document.querySelectorAll('${view.rows}').length === ${demo.library.length}`, `${view.tab} group expansion`);
+  }
+
+  await navigate("rename");
+  await check(`document.querySelector('#rename-select-all').checked && !document.querySelector('#rename-select-all').indeterminate`, "Rename select-all reflects the initially selected applicable proposals");
+  await check(`[...document.querySelectorAll('input[data-check]:disabled')].length > 0 && [...document.querySelectorAll('input[data-check]:disabled')].every((box) => !box.checked)`, "Inapplicable rename proposals remain disabled and unchecked");
+  await page.evaluate(`([...document.querySelectorAll('[data-rename-group-check]')].find((box) => !box.disabled)).click()`);
+  await check(`document.querySelector('#rename-select-all').indeterminate && [...([...document.querySelectorAll('[data-rename-group-check]')].find((box) => !box.disabled).closest('.rename-group').querySelectorAll('input[data-check]:not(:disabled)'))].every((box) => !box.checked)`, "Rename group selection shows a mixed global state and updates its file boxes");
+  await page.evaluate(`([...document.querySelectorAll('[data-rename-group-check]')].find((box) => !box.disabled)).click()`);
+  await page.evaluate(`document.querySelector('#rename-select-all').click()`);
+  await check(`[...document.querySelectorAll('input[data-check]:not(:disabled)')].every((box) => !box.checked) && [...document.querySelectorAll('input[data-check]:disabled')].every((box) => !box.checked)`, "Rename global selection clears only applicable proposals");
+  await page.evaluate(`document.querySelector('#rename-select-all').click()`);
+  await check(`document.querySelector('#rename-select-all').checked && [...document.querySelectorAll('input[data-check]:not(:disabled)')].every((box) => box.checked)`, "Rename global selection selects applicable proposals and updates file boxes");
+  await navigate("files");
+  await navigate("rename");
+  await check(`document.querySelector('#rename-select-all').checked`, "Rename selection persists across tab redraws");
+
+  await navigate("reencode");
+  await page.evaluate(`const box = document.querySelector('#re-select-all'); box.checked = true; box.dispatchEvent(new Event('change', { bubbles: true }));`);
+  await page.waitFor(`document.querySelector('#re-select-all').checked`, "Re-encode select all");
+  await check(`[...document.querySelectorAll('input[data-re-check]:not(:disabled)')].every((box) => box.checked)`, "Re-encode select-all selects every eligible file");
+  await page.evaluate(`([...document.querySelectorAll('[data-re-group-check]')].find((box) => !box.disabled)).click()`);
+  await page.waitFor(`document.querySelector('#re-select-all').indeterminate`, "Re-encode mixed selection");
+  await navigate("sync");
+  await navigate("reencode");
+  await page.waitFor(`document.querySelector('#re-select-all').indeterminate`, "Re-encode mixed selection after redraw");
+  console.log("Browser checks passed: grouped expand/collapse, redraw persistence, and global/per-group selection.");
+}
+
 // ---- Main -----------------------------------------------------------------------------------------
 
 const version = await appVersion();
@@ -244,6 +308,8 @@ try {
     await writeFile(join(outDir, shot.file), png);
     console.log(`docs/${shot.file}  ${shot.size.width}x${shot.size.height}  ${Math.round(png.length / 1024)} KB`);
   }
+
+  if (runTests) await verifyGroupedControls(page);
 
   await page.send("Browser.close").catch(() => {});
   page.close();
