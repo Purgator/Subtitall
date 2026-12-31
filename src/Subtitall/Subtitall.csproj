@@ -6,7 +6,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <ServerGarbageCollection>false</ServerGarbageCollection>
     <PublishReadyToRun>true</PublishReadyToRun>
-    <Version>0.15.0</Version>
+    <Version>0.15.1</Version>
     <Title>Subtitall</Title>
     <Authors>Purgator</Authors>
     <Product>Subtitall</Product>
