@@ -48,8 +48,11 @@ public static class ReencodeEndpoints
         api.MapPost("/preflight", (PreflightRequest request, ReencodeService reencode) =>
             Results.Ok(reencode.Preflight(request.Items ?? [])));
 
-        api.MapPost("/start", (StartRequest request, ReencodeService reencode) =>
-            Results.Ok(new { queued = reencode.Start(request.ItemIds ?? [], request.Quality) }));
+        api.MapPost("/start", async (StartRequest request, FfmpegService ffmpeg, ReencodeService reencode, CancellationToken ct) =>
+        {
+            await ffmpeg.GetHardwareAsync(ct);
+            return Results.Ok(new { queued = reencode.Start(request.ItemIds ?? [], request.Quality) });
+        });
 
         api.MapPost("/cancel", (CancelRequest request, ReencodeService reencode) =>
         {
@@ -64,10 +67,13 @@ public static class ReencodeEndpoints
             Results.Ok(reencode.Revert(request.ItemIds ?? [])));
 
         // ---- Trial and comparison --------------------------------------------------------------
-        api.MapPost("/trial", (TrialRequest request, ReencodeService reencode) =>
-            reencode.StartTrial(request.ItemId ?? "")
+        api.MapPost("/trial", async (TrialRequest request, FfmpegService ffmpeg, ReencodeService reencode, CancellationToken ct) =>
+        {
+            await ffmpeg.GetHardwareAsync(ct);
+            return reencode.StartTrial(request.ItemId ?? "")
                 ? Results.Accepted()
-                : Results.Conflict(new { message = "Wait for the running encodes to finish before testing another file" }));
+                : Results.Conflict(new { message = "Wait for the running encodes to finish before testing another file" });
+        });
 
         api.MapPost("/trial/cancel", (CancelTrialRequest request, ReencodeService reencode) =>
         {

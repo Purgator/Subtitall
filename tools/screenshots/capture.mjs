@@ -266,6 +266,10 @@ async function verifyGroupedControls(page) {
   await check(`document.querySelector('#rename-select-all').checked`, "Rename selection persists across tab redraws");
 
   await navigate("reencode");
+  await page.evaluate(`document.querySelector('#re-more').click()`);
+  await page.waitFor(`!!document.querySelector('#re-encoder')`, "Re-encode more options");
+  await check(`!!document.querySelector('#re-encoder option[value="auto"]') && !!document.querySelector('#re-encoder option[value="software"]') && !!document.querySelector('#re-speed option[value="fastest"]') && !!document.querySelector('#re-hardware-decoding') && !!document.querySelector('#re-full-power')`, "Re-encode manual optimization controls");
+  await page.evaluate(`document.querySelector('#re-more').click()`);
   await page.evaluate(`const box = document.querySelector('#re-select-all'); box.checked = true; box.dispatchEvent(new Event('change', { bubbles: true }));`);
   await page.waitFor(`document.querySelector('#re-select-all').checked`, "Re-encode select all");
   await check(`[...document.querySelectorAll('input[data-re-check]:not(:disabled)')].every((box) => box.checked)`, "Re-encode select-all selects every eligible file");

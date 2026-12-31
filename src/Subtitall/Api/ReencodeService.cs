@@ -10,7 +10,7 @@ public enum ReencodeState { Queued, Encoding, Checking, Done, Failed }
 public sealed class ReencodeJob
 {
     public required string ItemId { get; init; }
-    public required EncodeOptions Options { get; init; }
+    public required EncodeOptions Options { get; set; }
     public ReencodeState State { get; set; }
     public double Percent { get; set; }
     public double Speed { get; set; }
@@ -32,7 +32,7 @@ public sealed class ReencodeTrial
     public required string ItemId { get; init; }
     public required string FileName { get; init; }
     public required string Key { get; init; }
-    public required EncodeOptions Options { get; init; }
+    public required EncodeOptions Options { get; set; }
     /// <summary>running, done, failed.</summary>
     public string State { get; set; } = "running";
     public double Percent { get; set; }
@@ -54,6 +54,7 @@ public sealed record ReencodePreflightItem(string? ItemId, QualityLevel? Quality
 /// </summary>
 public sealed class ReencodeService
 {
+    private sealed class HardwareEncodeException(string message) : InvalidOperationException(message);
     private readonly LibraryService _library;
     private readonly SettingsService _settings;
     private readonly FfmpegService _ffmpeg;
@@ -128,6 +129,9 @@ public sealed class ReencodeService
         codec = t.Options.Codec,
         speed = t.Options.Speed,
         maxHeight = t.Options.MaxHeight,
+        encoder = t.Options.Encoder,
+        hardware = t.Options.Hardware,
+        hardwareDecoding = t.Options.HardwareDecoding,
     };
 
     private void PublishStatus() => _events.Publish("reencode-changed", Status());
@@ -138,7 +142,7 @@ public sealed class ReencodeService
     public async Task<IReadOnlyList<object>> AnalyzeAsync(CancellationToken ct)
     {
         var tools = await _ffmpeg.GetAsync(ct) ?? throw new InvalidOperationException("ffmpeg is not installed");
-        var options = EncodeOptions.From(_settings.Current.Reencode);
+        var options = CurrentOptions();
         var items = _library.GetAll();
         var results = new object[items.Count];
         var adopted = false;
@@ -199,11 +203,19 @@ public sealed class ReencodeService
 
     private bool TrialMatchesCurrentSettings(ReencodeTrial trial)
     {
-        var options = EncodeOptions.From(_settings.Current.Reencode);
+        var options = CurrentOptions();
         return trial.Options.Codec == options.Codec
             && trial.Options.Speed == options.Speed
-            && trial.Options.MaxHeight == options.MaxHeight;
+            && trial.Options.MaxHeight == options.MaxHeight
+            && trial.Options.Encoder == options.Encoder
+            && trial.Options.Hardware == options.Hardware
+            && trial.Options.HardwareDecoding == options.HardwareDecoding;
     }
+
+    private EncodeOptions CurrentOptions() => EncodeOptions.From(_settings.Current.Reencode, _ffmpeg.Hardware);
+
+    private static bool HasHardwarePath(VideoInfo info, EncodeOptions options) =>
+        EncodePlanner.UsesHardware(info, options) || options.HardwareDecoding;
 
     private static string? DestinationVolume(string path)
     {
@@ -245,7 +257,7 @@ public sealed class ReencodeService
             var job = new ReencodeJob
             {
                 ItemId = item.Id,
-                Options = EncodeOptions.From(_settings.Current.Reencode),
+                Options = CurrentOptions(),
                 State = ReencodeState.Done,
                 Percent = 100,
                 OriginalBytes = new FileInfo(item.Path).Length,
@@ -299,7 +311,7 @@ public sealed class ReencodeService
     /// <summary>Queues files for re-encoding with the current settings. Returns how many were queued.</summary>
     public int Start(IReadOnlyList<string> itemIds, QualityLevel? quality)
     {
-        var options = EncodeOptions.From(_settings.Current.Reencode);
+        var options = CurrentOptions();
         if (quality is { } q)
             options = options with { Quality = q };
 
@@ -382,8 +394,9 @@ public sealed class ReencodeService
         var info = await ProbeAsync(tools, source, ct) ?? throw new InvalidOperationException("This file could not be read");
         if (!info.HasVideo)
             throw new InvalidOperationException("No video track found");
-        if (!tools.Encoders.Contains(EncodePlanner.Encoder(job.Options.Codec)))
-            throw new InvalidOperationException($"This ffmpeg cannot encode {job.Options.Codec} ({EncodePlanner.Encoder(job.Options.Codec)} is missing)");
+        var encoder = EncodePlanner.EncoderName(info, job.Options);
+        if (!tools.Encoders.Contains(encoder))
+            throw new InvalidOperationException($"This ffmpeg cannot encode {job.Options.Codec} ({encoder} is missing)");
         job.OriginalBytes = info.SizeBytes;
         EnsureFreeSpace(source, ExpectedBytes(item, job.Options.Quality) ?? info.SizeBytes);
 
@@ -391,32 +404,26 @@ public sealed class ReencodeService
         var part = pending + ".part";
         try
         {
-            var reader = new FfmpegRunner.ProgressReader();
-            var started = DateTime.UtcNow;
-            var lastReport = DateTime.MinValue;
-            var result = await FfmpegRunner.RunAsync(tools.Ffmpeg, EncodePlanner.BuildEncodeArgs(info, job.Options, source, part), ct,
-                line =>
+            while (true)
+            {
+                try
                 {
-                    if (reader.Read(line) is not { } progress || info.DurationSeconds <= 0)
-                        return;
-                    job.Percent = Math.Clamp(progress.Seconds / info.DurationSeconds * 100, 0, 99.9);
-                    job.Speed = progress.Speed;
-                    // Measured on the wall clock: ffmpeg's own speed figure jumps around.
-                    var elapsed = (DateTime.UtcNow - started).TotalSeconds;
-                    job.EtaSeconds = EncodePlanner.EstimateRemainingSeconds(info.DurationSeconds, progress.Seconds, elapsed);
-                    if ((DateTime.UtcNow - lastReport).TotalMilliseconds < 700)
-                        return;
-                    lastReport = DateTime.UtcNow;
-                    _events.Publish("reencode-progress", new { itemId = job.ItemId, percent = Math.Round(job.Percent, 1), job.Speed, job.EtaSeconds });
-                }, background: true);
-
-            if (result.ExitCode != 0)
-                throw new InvalidOperationException(result.LastError.Length > 0 ? result.LastError : $"ffmpeg stopped with code {result.ExitCode}");
-
-            // A new file that is shorter than the original must never be offered as its replacement.
-            var encoded = await ProbeAsync(tools, part, ct);
-            if (encoded is null || !encoded.HasVideo || !EncodePlanner.DurationMatches(info.DurationSeconds, encoded.DurationSeconds))
-                throw new InvalidOperationException("The new file came out incomplete — the original was kept");
+                    await EncodeAttemptAsync(job, tools, info, source, part, ct);
+                    break;
+                }
+                catch (HardwareEncodeException ex) when (HasHardwarePath(info, job.Options))
+                {
+                    _logger.LogWarning(ex, "Hardware encoding failed for {File}; retrying on the processor", source);
+                    var processorOptions = job.Options with { Hardware = HardwareKind.None, HardwareDecoding = false };
+                    var processorEncoder = EncodePlanner.EncoderName(info, processorOptions);
+                    if (!tools.Encoders.Contains(processorEncoder))
+                        throw new InvalidOperationException($"Hardware encoding failed and this ffmpeg cannot encode {job.Options.Codec} ({processorEncoder} is missing)");
+                    job.Options = processorOptions;
+                    job.Percent = job.Speed = 0;
+                    job.EtaSeconds = null;
+                    _probes.TryRemove(part, out _);
+                }
+            }
 
             File.Move(part, pending, overwrite: true);
         }
@@ -450,6 +457,34 @@ public sealed class ReencodeService
             _logger.LogWarning(ex, "Quality check failed for {File}", source);
         }
         lock (_lock) job.State = ReencodeState.Done;
+    }
+
+    private async Task EncodeAttemptAsync(ReencodeJob job, FfmpegTools tools, VideoInfo info, string source, string part, CancellationToken ct)
+    {
+        var reader = new FfmpegRunner.ProgressReader();
+        var started = DateTime.UtcNow;
+        var lastReport = DateTime.MinValue;
+        var result = await FfmpegRunner.RunAsync(tools.Ffmpeg, EncodePlanner.BuildEncodeArgs(info, job.Options, source, part), ct,
+            line =>
+            {
+                if (reader.Read(line) is not { } progress || info.DurationSeconds <= 0)
+                    return;
+                job.Percent = Math.Clamp(progress.Seconds / info.DurationSeconds * 100, 0, 99.9);
+                job.Speed = progress.Speed;
+                var elapsed = (DateTime.UtcNow - started).TotalSeconds;
+                job.EtaSeconds = EncodePlanner.EstimateRemainingSeconds(info.DurationSeconds, progress.Seconds, elapsed);
+                if ((DateTime.UtcNow - lastReport).TotalMilliseconds < 700)
+                    return;
+                lastReport = DateTime.UtcNow;
+                _events.Publish("reencode-progress", new { itemId = job.ItemId, percent = Math.Round(job.Percent, 1), job.Speed, job.EtaSeconds });
+            }, background: true, fullPower: job.Options.FullPower);
+
+        if (result.ExitCode != 0)
+            throw new HardwareEncodeException(result.LastError.Length > 0 ? result.LastError : $"ffmpeg stopped with code {result.ExitCode}");
+
+        var encoded = await ProbeAsync(tools, part, ct);
+        if (encoded is null || !encoded.HasVideo || !EncodePlanner.DurationMatches(info.DurationSeconds, encoded.DurationSeconds))
+            throw new HardwareEncodeException("The new file came out incomplete — the original was kept");
     }
 
     private static void EnsureFreeSpace(string path, long needed)
@@ -681,7 +716,7 @@ public sealed class ReencodeService
                 ItemId = itemId,
                 FileName = item.FileName,
                 Key = $"trial-{++_trialCount}",
-                Options = EncodeOptions.From(_settings.Current.Reencode),
+                Options = CurrentOptions(),
                 OriginalBytes = item.SizeBytes,
                 Step = "Reading the file…",
             };
@@ -740,9 +775,32 @@ public sealed class ReencodeService
         var info = await ProbeAsync(tools, item.Path, ct) ?? throw new InvalidOperationException("This file could not be read");
         if (!info.HasVideo)
             throw new InvalidOperationException("No video track found");
-        if (!tools.Encoders.Contains(EncodePlanner.Encoder(trial.Options.Codec)))
-            throw new InvalidOperationException($"This ffmpeg cannot encode {trial.Options.Codec} ({EncodePlanner.Encoder(trial.Options.Codec)} is missing)");
+        var encoder = EncodePlanner.EncoderName(info, trial.Options);
+        if (!tools.Encoders.Contains(encoder))
+            throw new InvalidOperationException($"This ffmpeg cannot encode {trial.Options.Codec} ({encoder} is missing)");
 
+        try
+        {
+            await RunTrialCoreAsync(trial, tools, item, info, useHardware: true, ct);
+        }
+        catch (HardwareEncodeException ex) when (EncodePlanner.UsesHardware(info, trial.Options))
+        {
+            _logger.LogWarning(ex, "Hardware trial failed for {File}; retrying on the processor", item.Path);
+            trial.Levels.Clear();
+            trial.Percent = 0;
+            trial.Step = "Hardware encoding failed — retrying on the processor…";
+            var processorOptions = trial.Options with { Hardware = HardwareKind.None, HardwareDecoding = false };
+            var processorEncoder = EncodePlanner.EncoderName(info, processorOptions);
+            if (!tools.Encoders.Contains(processorEncoder))
+                throw new InvalidOperationException($"Hardware trial failed and this ffmpeg cannot encode {trial.Options.Codec} ({processorEncoder} is missing)");
+            await RunTrialCoreAsync(trial, tools, item, info, useHardware: false, ct);
+        }
+    }
+
+    private async Task RunTrialCoreAsync(
+        ReencodeTrial trial, FfmpegTools tools, MediaItem item, VideoInfo info, bool useHardware, CancellationToken ct)
+    {
+        var encodeOptions = useHardware ? trial.Options : trial.Options with { Hardware = HardwareKind.None, HardwareDecoding = false };
         var directory = Path.Combine(_workDirectory, trial.Key);
         Directory.CreateDirectory(directory);
 
@@ -780,7 +838,7 @@ public sealed class ReencodeService
 
         foreach (var level in levels)
         {
-            var options = trial.Options with { Quality = level };
+            var options = encodeOptions with { Quality = level };
             var name = level.ToString().ToLowerInvariant();
             long encodedBytes = 0;
             var scores = new List<double>();
@@ -789,9 +847,10 @@ public sealed class ReencodeService
                 Advance($"Encoding excerpt {i + 1} of {starts.Count} — {LevelName(level)}…");
                 var sample = Path.Combine(directory, $"{name}-{i}.mkv");
                 var result = await FfmpegRunner.RunAsync(tools.Ffmpeg,
-                    EncodePlanner.BuildSampleArgs(info, options, item.Path, starts[i], length, sample), ct, background: true);
+                    EncodePlanner.BuildSampleArgs(info, options, item.Path, starts[i], length, sample), ct,
+                    background: true, fullPower: options.FullPower);
                 if (result.ExitCode != 0)
-                    throw new InvalidOperationException(result.LastError.Length > 0 ? result.LastError : "ffmpeg could not encode an excerpt");
+                    throw new HardwareEncodeException(result.LastError.Length > 0 ? result.LastError : "ffmpeg could not encode an excerpt");
                 encodedBytes += new FileInfo(sample).Length;
 
                 Advance($"Comparing with the original — {LevelName(level)}…");

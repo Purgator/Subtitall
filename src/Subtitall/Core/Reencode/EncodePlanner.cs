@@ -4,15 +4,30 @@ namespace Subtitall.Core.Reencode;
 
 public enum TargetCodec { Hevc, Av1, H264 }
 
+public enum HardwareKind { None, Nvidia, Intel, Amd, Apple }
+
+public enum EncoderChoice { Auto, Software }
+
 /// <summary>How much quality is traded for size. All three aim at "you can't tell at normal viewing".</summary>
 public enum QualityLevel { High, Balanced, Compact }
 
-public enum EncodeSpeed { Fast, Normal, Slow }
+public enum EncodeSpeed { Fast, Normal, Slow, Fastest }
 
 public sealed record EncodeOptions(TargetCodec Codec, QualityLevel Quality, EncodeSpeed Speed, int MaxHeight)
 {
-    public static EncodeOptions From(ReencodeSettings settings) =>
-        new(settings.Codec, settings.Quality, settings.Speed, settings.MaxHeight is 480 or 720 or 1080 or 2160 ? settings.MaxHeight : 0);
+    public EncoderChoice Encoder { get; init; } = EncoderChoice.Auto;
+    public HardwareKind Hardware { get; init; }
+    public bool HardwareDecoding { get; init; }
+    public bool FullPower { get; init; }
+
+    public static EncodeOptions From(ReencodeSettings settings, IReadOnlyDictionary<TargetCodec, HardwareKind>? detected = null) =>
+        new(settings.Codec, settings.Quality, settings.Speed, settings.MaxHeight is 480 or 720 or 1080 or 2160 ? settings.MaxHeight : 0)
+        {
+            Encoder = settings.Encoder,
+            Hardware = HardwareEncoders.For(settings.Encoder, settings.Codec, detected ?? new Dictionary<TargetCodec, HardwareKind>()),
+            HardwareDecoding = settings.HardwareDecoding,
+            FullPower = settings.FullPower,
+        };
 }
 
 public enum AdviceKind { Recommended, AlreadyEfficient, AlreadySmall, Hdr, NoVideo }
@@ -93,9 +108,11 @@ public static class EncodePlanner
 
     private static string Preset(TargetCodec codec, EncodeSpeed speed) => (codec, speed) switch
     {
+        (TargetCodec.Av1, EncodeSpeed.Fastest) => "13",
         (TargetCodec.Av1, EncodeSpeed.Fast) => "8",
         (TargetCodec.Av1, EncodeSpeed.Normal) => "6",
         (TargetCodec.Av1, _) => "4",
+        (_, EncodeSpeed.Fastest) => "ultrafast",
         (_, EncodeSpeed.Fast) => "fast",
         (_, EncodeSpeed.Normal) => "medium",
         _ => "slow",
@@ -105,12 +122,59 @@ public static class EncodePlanner
     public static int? TargetHeight(VideoInfo info, EncodeOptions options) =>
         options.MaxHeight > 0 && info.Height > options.MaxHeight ? options.MaxHeight : null;
 
+    /// <summary>Whether the selected hardware encoder can safely accept this source.</summary>
+    public static bool UsesHardware(VideoInfo info, EncodeOptions options)
+    {
+        if (options.Hardware == HardwareKind.None)
+            return false;
+
+        var pixelFormat = info.PixelFormat;
+        if (!pixelFormat.Contains("420", StringComparison.OrdinalIgnoreCase)
+            && !pixelFormat.Equals("nv12", StringComparison.OrdinalIgnoreCase)
+            && !pixelFormat.Equals("p010le", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        var deep = pixelFormat.Contains("10", StringComparison.OrdinalIgnoreCase)
+            || pixelFormat.Contains("12", StringComparison.OrdinalIgnoreCase)
+            || pixelFormat.Equals("p010le", StringComparison.OrdinalIgnoreCase);
+        return options.Codec != TargetCodec.H264 || !deep;
+    }
+
+    /// <summary>The encoder actually used, including the per-source hardware eligibility check.</summary>
+    public static string EncoderName(VideoInfo info, EncodeOptions options) =>
+        UsesHardware(info, options) ? HardwareEncoders.Encoder(options.Hardware, options.Codec) : Encoder(options.Codec);
+
     /// <summary>Encoder, quality and picture arguments — shared by the trial and the real encode.</summary>
     public static List<string> VideoArgs(VideoInfo info, EncodeOptions options)
     {
         var args = new List<string>();
         if (TargetHeight(info, options) is { } height)
             args.AddRange(["-vf", $"scale=-2:{height}:flags=lanczos"]);
+
+        if (UsesHardware(info, options))
+        {
+            var value = Crf(options.Codec, options.Quality).ToString(CultureInfo.InvariantCulture);
+            args.AddRange(["-c:v", HardwareEncoders.Encoder(options.Hardware, options.Codec)]);
+            switch (options.Hardware)
+            {
+                case HardwareKind.Nvidia:
+                    args.AddRange(["-preset", NvencPreset(options.Speed), "-rc", "vbr", "-cq", value, "-b:v", "0"]);
+                    break;
+                case HardwareKind.Intel:
+                    args.AddRange(["-preset", QsvPreset(options.Speed), "-rc", "icq", "-global_quality", value]);
+                    break;
+                case HardwareKind.Amd:
+                    args.AddRange(["-quality", AmfQuality(options.Speed), "-rc", "cqp", "-qp_i", value, "-qp_p", value]);
+                    break;
+                case HardwareKind.Apple:
+                    args.AddRange(["-q:v", VideoToolboxQuality(options.Quality).ToString(CultureInfo.InvariantCulture)]);
+                    if (options.Speed == EncodeSpeed.Fastest)
+                        args.AddRange(["-realtime", "1"]);
+                    break;
+            }
+            args.AddRange(["-pix_fmt", IsDeep(info.PixelFormat) ? "p010le" : "nv12"]);
+            return args;
+        }
 
         args.AddRange(["-c:v", Encoder(options.Codec), "-preset", Preset(options.Codec, options.Speed),
             "-crf", Crf(options.Codec, options.Quality).ToString(CultureInfo.InvariantCulture)]);
@@ -135,6 +199,41 @@ public static class EncodePlanner
         return args;
     }
 
+    private static string NvencPreset(EncodeSpeed speed) => speed switch
+    {
+        EncodeSpeed.Fastest => "p1",
+        EncodeSpeed.Fast => "p2",
+        EncodeSpeed.Slow => "p6",
+        _ => "p4",
+    };
+
+    private static string QsvPreset(EncodeSpeed speed) => speed switch
+    {
+        EncodeSpeed.Fastest => "veryfast",
+        EncodeSpeed.Fast => "faster",
+        EncodeSpeed.Slow => "slow",
+        _ => "medium",
+    };
+
+    private static string AmfQuality(EncodeSpeed speed) => speed switch
+    {
+        EncodeSpeed.Fastest or EncodeSpeed.Fast => "speed",
+        EncodeSpeed.Slow => "quality",
+        _ => "balanced",
+    };
+
+    private static int VideoToolboxQuality(QualityLevel quality) => quality switch
+    {
+        QualityLevel.High => 75,
+        QualityLevel.Balanced => 55,
+        _ => 35,
+    };
+
+    private static bool IsDeep(string pixelFormat) =>
+        pixelFormat.Contains("10", StringComparison.OrdinalIgnoreCase)
+        || pixelFormat.Contains("12", StringComparison.OrdinalIgnoreCase)
+        || pixelFormat.Equals("p010le", StringComparison.OrdinalIgnoreCase);
+
     // The formats x264/x265 take as they are; anything else (RGB, palettes…) is converted.
     private static bool IsPlanarYuv(string pixelFormat) =>
         pixelFormat.StartsWith("yuv4", StringComparison.Ordinal) || pixelFormat.StartsWith("yuvj4", StringComparison.Ordinal);
@@ -150,6 +249,8 @@ public static class EncodePlanner
         // Old containers (AVI…) often carry no timestamps; Matroska needs them.
         if (!mp4 && !IsMatroska(input))
             args.AddRange(["-fflags", "+genpts"]);
+        if (options.HardwareDecoding)
+            args.AddRange(["-hwaccel", "auto"]);
         args.AddRange(["-i", input, "-map", "0:V", "-map", "0:a?", "-map", "0:s?"]);
         if (!mp4)
             args.AddRange(["-map", "0:t?"]); // fonts used by styled subtitles

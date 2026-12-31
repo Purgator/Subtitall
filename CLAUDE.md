@@ -93,7 +93,8 @@ Packaging facts (verified 2026-10; do not "fix" these):
   (`sync-changed` / `sync-progress` events).
 - **Re-encoding** (the Re-encode tab) — `Core/Reencode/` is pure and tested: `VideoInfo` (ffprobe
   JSON), `EncodePlanner` (is a file worth it, ffmpeg arguments, file names, trial maths, quality
-  labels), `FfmpegRunner` (process + parsers), `FfmpegLocator` / `FfmpegDownload` / `FfmpegPackageManagers` (where
+  labels), `HardwareEncoders` (compiled-encoder list + real argument probes + family selection),
+  `FfmpegRunner` (process + parsers), `FfmpegLocator` / `FfmpegDownload` / `FfmpegPackageManagers` (where
   ffmpeg is, which build to fetch, which package managers can install it instead). `Api/FfmpegService` finds or downloads ffmpeg (`ffmpeg-status` events),
   `Api/ReencodeService` runs one encode at a time, the trial on excerpts, and keep/undo
   (`reencode-changed`, `reencode-progress`, `reencode-trial` events); endpoints in
@@ -188,8 +189,12 @@ Packaging facts (verified 2026-10; do not "fix" these):
   pending decision (`AdoptPending`), not a new video (`LibraryService` skips it).
 - **Only the picture is encoded**: `-map 0:V` (capital V: no cover art) + audio, subtitles and
   attachments copied. MP4/M4V stay MP4 (`hvc1` tag, faststart, no attachments); everything else
-  becomes MKV. Quality is constant-quality (CRF) only — no bitrate targets, no hardware encoders
-  (they compress worse at equal quality, which defeats the purpose).
+  becomes MKV. Quality is constant-quality only — no bitrate targets. `HardwareEncoders` parses
+  ffmpeg's compiled-in encoders, then probes each with the same 8-frame arguments used by real
+  encodes; Auto picks the best working family per codec (NVIDIA, Intel, AMD, Apple). The planner
+  falls back to software for unsupported source pixel formats and failed hardware jobs/trials.
+  Hardware encoders may compress worse at equal quality; the trial reports the real size and score,
+  and *Processor only* retains the old software path.
 - **ffmpeg is never bundled** (size, and the installer must stay small): it is downloaded on
   request into `%APPDATA%/Subtitall/ffmpeg`, or found on the PATH / in the user's folder. Builds:
   BtbN `latest` release for Windows and Linux (asset names carry the version — pick the newest
@@ -211,7 +216,8 @@ Packaging facts (verified 2026-10; do not "fix" these):
   estimate within ~6 % of the real encode once fixed). The picture
   score is SSIM on those excerpts; its plain-words labels are in `EncodePlanner.QualityLabel`.
 - Trials are cached per file for the app session and shown as clickable, tinted rows; changing codec,
-  speed or maximum height makes a cached trial stale without deleting it. Disk-space warnings are
+  speed, maximum height, encoder choice, detected hardware or GPU decoding makes a cached trial stale
+  without deleting it. Disk-space warnings are
   non-blocking and appear only when known free space is below the expected selected size (trial
   estimate when available, otherwise original size); unknown capacity never produces a warning.
 

@@ -143,6 +143,134 @@ public class ReencodeTests
         Assert.Contains(expected, line);
     }
 
+    [Theory]
+    [InlineData(HardwareKind.Nvidia, "hevc_nvenc -preset p1 -rc vbr -cq 19 -b:v 0 -pix_fmt nv12")]
+    [InlineData(HardwareKind.Intel, "hevc_qsv -preset veryfast -rc icq -global_quality 19 -pix_fmt nv12")]
+    [InlineData(HardwareKind.Amd, "hevc_amf -quality speed -rc cqp -qp_i 19 -qp_p 19 -pix_fmt nv12")]
+    [InlineData(HardwareKind.Apple, "hevc_videotoolbox -q:v 75 -realtime 1 -pix_fmt nv12")]
+    public void Hardware_arguments_use_family_specific_quality_and_fastest_settings(HardwareKind hardware, string expected)
+    {
+        var options = new EncodeOptions(TargetCodec.Hevc, QualityLevel.High, EncodeSpeed.Fastest, 0) { Hardware = hardware };
+
+        Assert.Contains(expected, string.Join(' ', EncodePlanner.VideoArgs(Video(), options)));
+    }
+
+    [Theory]
+    [InlineData(HardwareKind.Nvidia, "p1", "p2", "p4", "p6")]
+    [InlineData(HardwareKind.Intel, "veryfast", "faster", "medium", "slow")]
+    [InlineData(HardwareKind.Amd, "speed", "speed", "balanced", "quality")]
+    [InlineData(HardwareKind.Apple, "", "", "", "")]
+    public void Hardware_speed_presets_cover_fastest_fast_normal_and_slow(
+        HardwareKind hardware, string fastest, string fast, string normal, string slow)
+    {
+        var expected = new[] { fastest, fast, normal, slow };
+        var speeds = new[] { EncodeSpeed.Fastest, EncodeSpeed.Fast, EncodeSpeed.Normal, EncodeSpeed.Slow };
+
+        for (var index = 0; index < speeds.Length; index++)
+        {
+            var args = string.Join(' ', EncodePlanner.VideoArgs(Video(),
+                new EncodeOptions(TargetCodec.Hevc, QualityLevel.Balanced, speeds[index], 0) { Hardware = hardware }));
+            if (hardware == HardwareKind.Apple)
+            {
+                Assert.Contains("-q:v 55", args);
+                Assert.Equal(index == 0, args.Contains("-realtime 1", StringComparison.Ordinal));
+            }
+            else
+                Assert.Contains(expected[index], args);
+        }
+    }
+
+    [Theory]
+    [InlineData(QualityLevel.High, 19, 75)]
+    [InlineData(QualityLevel.Balanced, 22, 55)]
+    [InlineData(QualityLevel.Compact, 25, 35)]
+    public void Hardware_quality_values_match_each_familys_constant_quality_control(QualityLevel quality, int qsvValue, int videoToolboxValue)
+    {
+        var nvenc = string.Join(' ', EncodePlanner.VideoArgs(Video(), new EncodeOptions(TargetCodec.Hevc, quality, EncodeSpeed.Normal, 0) { Hardware = HardwareKind.Nvidia }));
+        var qsv = string.Join(' ', EncodePlanner.VideoArgs(Video(), new EncodeOptions(TargetCodec.Hevc, quality, EncodeSpeed.Normal, 0) { Hardware = HardwareKind.Intel }));
+        var amf = string.Join(' ', EncodePlanner.VideoArgs(Video(), new EncodeOptions(TargetCodec.Hevc, quality, EncodeSpeed.Normal, 0) { Hardware = HardwareKind.Amd }));
+        var videoToolbox = string.Join(' ', EncodePlanner.VideoArgs(Video(), new EncodeOptions(TargetCodec.Hevc, quality, EncodeSpeed.Normal, 0) { Hardware = HardwareKind.Apple }));
+
+        Assert.Contains($"-cq {qsvValue}", nvenc);
+        Assert.Contains($"-global_quality {qsvValue}", qsv);
+        Assert.Contains($"-qp_i {qsvValue} -qp_p {qsvValue}", amf);
+        Assert.Contains($"-q:v {videoToolboxValue}", videoToolbox);
+    }
+
+    [Fact]
+    public void Hardware_is_skipped_for_unsupported_chroma_and_10_bit_h264()
+    {
+        var h264 = Default with { Codec = TargetCodec.H264, Hardware = HardwareKind.Intel };
+        var hevc = Default with { Hardware = HardwareKind.Intel };
+
+        Assert.False(EncodePlanner.UsesHardware(Video(pixelFormat: "yuv422p"), hevc));
+        Assert.False(EncodePlanner.UsesHardware(Video(pixelFormat: "yuv420p10le"), h264));
+        Assert.True(EncodePlanner.UsesHardware(Video(pixelFormat: "yuv420p10le"), hevc));
+        Assert.Contains("-c:v libx264", string.Join(' ', EncodePlanner.VideoArgs(Video(pixelFormat: "yuv420p10le"), h264)));
+    }
+
+    [Fact]
+    public void Hardware_decoding_is_only_added_to_full_encode_arguments()
+    {
+        var options = Default with { HardwareDecoding = true };
+
+        var full = string.Join(' ', EncodePlanner.BuildEncodeArgs(Video(), options, "input.mkv", "output.mkv"));
+        var sample = string.Join(' ', EncodePlanner.BuildSampleArgs(Video(), options, "input.mkv", 0, 8, "sample.mkv"));
+
+        Assert.Contains("-hwaccel auto -i input.mkv", full);
+        Assert.DoesNotContain("-hwaccel", sample);
+    }
+
+    [Fact]
+    public void Compiled_hardware_encoders_are_parsed_from_ffmpeg_capability_lines()
+    {
+        var compiled = HardwareEncoders.Compiled("""
+            V....D h264_nvenc NVIDIA NVENC H.264 encoder
+            V..... hevc_qsv Intel Quick Sync Video HEVC encoder
+            V....D libx265 libx265 H.265 encoder
+            """);
+
+        Assert.Equal(["h264_nvenc", "hevc_qsv"], compiled);
+    }
+
+    [Fact]
+    public void Hardware_selection_prefers_nvidia_then_intel_then_amd_then_apple_per_codec()
+    {
+        var selected = HardwareEncoders.Pick(["hevc_qsv", "hevc_nvenc", "av1_qsv", "av1_amf", "h264_amf", "h264_videotoolbox"]);
+
+        Assert.Equal(HardwareKind.Nvidia, selected[TargetCodec.Hevc]);
+        Assert.Equal(HardwareKind.Intel, selected[TargetCodec.Av1]);
+        Assert.Equal(HardwareKind.Amd, selected[TargetCodec.H264]);
+        Assert.Equal(HardwareKind.None, HardwareEncoders.For(EncoderChoice.Software, TargetCodec.Hevc, selected));
+        Assert.Equal(HardwareKind.Intel, HardwareEncoders.For(EncoderChoice.Auto, TargetCodec.Av1, selected));
+    }
+
+    [Fact]
+    public void Automatic_options_use_the_detected_encoder_and_manual_software_choice_disables_it()
+    {
+        var detected = new Dictionary<TargetCodec, HardwareKind> { [TargetCodec.Hevc] = HardwareKind.Intel };
+        var settings = new ReencodeSettings { Codec = TargetCodec.Hevc, Encoder = EncoderChoice.Auto, HardwareDecoding = true, FullPower = true };
+
+        var automatic = EncodeOptions.From(settings, detected);
+        settings.Encoder = EncoderChoice.Software;
+        var software = EncodeOptions.From(settings, detected);
+
+        Assert.Equal(HardwareKind.Intel, automatic.Hardware);
+        Assert.True(automatic.HardwareDecoding);
+        Assert.True(automatic.FullPower);
+        Assert.Equal(HardwareKind.None, software.Hardware);
+    }
+
+    [Fact]
+    public void Hardware_probe_uses_the_same_encoder_arguments_as_a_real_encode()
+    {
+        var args = string.Join(' ', HardwareEncoders.ProbeArgs("hevc_qsv"));
+
+        Assert.Contains("-c:v hevc_qsv -preset medium -rc icq -global_quality 22 -pix_fmt nv12", args);
+        Assert.Contains("-frames:v 8", args);
+        Assert.EndsWith("-f null -", args);
+    }
+
     [Fact]
     public void A_lower_crf_is_always_the_better_quality()
     {
@@ -547,12 +675,20 @@ public class ReencodeTests
         var service = new SettingsService(dir.Path);
         Assert.Equal((TargetCodec.Hevc, QualityLevel.Balanced, EncodeSpeed.Normal, 0),
             (service.Current.Reencode.Codec, service.Current.Reencode.Quality, service.Current.Reencode.Speed, service.Current.Reencode.MaxHeight));
+        Assert.Equal((EncoderChoice.Auto, false, false),
+            (service.Current.Reencode.Encoder, service.Current.Reencode.HardwareDecoding, service.Current.Reencode.FullPower));
 
-        service.Save(new AppSettings { Reencode = new ReencodeSettings { FfmpegPath = " \"C:\\Tools\\ffmpeg\\bin\" ", Quality = QualityLevel.High, MaxHeight = 720 } });
+        service.Save(new AppSettings { Reencode = new ReencodeSettings
+        {
+            FfmpegPath = " \"C:\\Tools\\ffmpeg\\bin\" ", Quality = QualityLevel.High, Speed = EncodeSpeed.Fastest,
+            MaxHeight = 720, Encoder = EncoderChoice.Software, HardwareDecoding = true, FullPower = true,
+        } });
         var reloaded = new SettingsService(dir.Path).Current.Reencode;
 
         Assert.Equal(@"C:\Tools\ffmpeg\bin", reloaded.FfmpegPath);
         Assert.Equal((QualityLevel.High, 720), (reloaded.Quality, reloaded.MaxHeight));
+        Assert.Equal((EncodeSpeed.Fastest, EncoderChoice.Software, true, true),
+            (reloaded.Speed, reloaded.Encoder, reloaded.HardwareDecoding, reloaded.FullPower));
     }
 
     [Fact]

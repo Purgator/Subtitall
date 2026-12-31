@@ -446,6 +446,7 @@ details.season[open] summary::before { content: "▾ "; }
 .re-options label { display: flex; align-items: center; gap: 8px; color: var(--dim); font-size: 13px; }
 .re-options select.input { width: auto; }
 .re-options .re-keep-original { color: var(--text); white-space: nowrap; }
+.re-options .re-toggle { white-space: nowrap; }
 .re-options input[type="checkbox"], .re-selection-bar input[type="checkbox"], .re-group-select input { accent-color: var(--accent); }
 .re-selection-bar { margin-bottom: 12px; }
 .re-selection-bar > label { display: flex; align-items: center; gap: 8px; color: var(--text); white-space: nowrap; }

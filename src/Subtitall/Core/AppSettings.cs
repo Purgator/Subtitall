@@ -44,6 +44,12 @@ public sealed class ReencodeSettings
 
     public Reencode.EncodeSpeed Speed { get; set; } = Subtitall.Core.Reencode.EncodeSpeed.Normal;
 
+    public Reencode.EncoderChoice Encoder { get; set; } = Subtitall.Core.Reencode.EncoderChoice.Auto;
+
+    public bool HardwareDecoding { get; set; }
+
+    public bool FullPower { get; set; }
+
     /// <summary>Scale taller videos down to this height; 0 keeps the resolution.</summary>
     public int MaxHeight { get; set; }
 

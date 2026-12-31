@@ -432,7 +432,7 @@ export function reencodeStatus() {
       { quality: "balanced", crf: 24, estimatedBytes: Math.round(tested.sizeBytes * 0.61), gainPercent: 39, ssim: 0.991, label: "Visually identical" },
       { quality: "compact", crf: 28, estimatedBytes: Math.round(tested.sizeBytes * 0.48), gainPercent: 52, ssim: 0.972, label: "Excellent" },
     ],
-    codec: "hevc", speed: "normal", maxHeight: 0,
+    codec: "hevc", speed: "normal", maxHeight: 0, encoder: "auto", hardware: "none", hardwareDecoding: false,
   } : null;
   const job = (item, state, extra = {}) => ({
     itemId: item.id, state, percent: 0, speed: 0, etaSeconds: null, originalBytes: item.sizeBytes, newBytes: 0,
@@ -446,7 +446,7 @@ export function reencodeStatus() {
     ffmpeg: {
       state: "ready", os: "windows", canDownload: true, source: "app", version: "8.0",
       path: "C:\\Users\\you\\AppData\\Roaming\\Subtitall\\ffmpeg\\ffmpeg.exe",
-      encoders: ["libx265", "libx264", "libsvtav1"], percent: null, downloadedBytes: 0, totalBytes: 0, message: null,
+      encoders: ["libx265", "libx264", "libsvtav1"], hardware: [], percent: null, downloadedBytes: 0, totalBytes: 0, message: null,
       blocked: false, hasDownload: true, fallbacks: ["winget (Windows' package manager)"], tried: [],
       installFolder: "C:\\Users\\you\\AppData\\Roaming\\Subtitall\\ffmpeg",
     },

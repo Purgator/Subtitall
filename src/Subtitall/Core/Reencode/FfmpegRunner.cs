@@ -24,7 +24,7 @@ public static partial class FfmpegRunner
     /// </summary>
     public static async Task<ProcessOutput> RunAsync(
         string executable, IEnumerable<string> arguments, CancellationToken ct,
-        Action<string>? onOutputLine = null, bool background = false)
+        Action<string>? onOutputLine = null, bool background = false, bool fullPower = false)
     {
         var start = new ProcessStartInfo(executable)
         {
@@ -59,7 +59,7 @@ public static partial class FfmpegRunner
         };
 
         process.Start();
-        if (background)
+        if (background && !fullPower)
         {
             // A long encode must not make the computer sluggish.
             try { process.PriorityClass = ProcessPriorityClass.BelowNormal; } catch (Exception) { /* not allowed — fine */ }

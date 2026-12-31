@@ -7,7 +7,10 @@ using Subtitall.Core.Reencode;
 namespace Subtitall.Api;
 
 /// <summary>An ffmpeg that was found and runs.</summary>
-public sealed record FfmpegTools(string Ffmpeg, string Ffprobe, FfmpegSource Source, string Version, IReadOnlyList<string> Encoders);
+public sealed record FfmpegTools(string Ffmpeg, string Ffprobe, FfmpegSource Source, string Version, IReadOnlyList<string> Encoders)
+{
+    public IReadOnlyList<string> HardwareEncoders { get; init; } = [];
+}
 
 /// <summary>
 /// What the UI is told about ffmpeg. States: ready, missing, downloading, installing, error.
@@ -18,7 +21,8 @@ public sealed record FfmpegTools(string Ffmpeg, string Ffprobe, FfmpegSource Sou
 public sealed record FfmpegStatus(
     string State, string Os, bool CanDownload, FfmpegSource? Source, string? Version, string? Path,
     IReadOnlyList<string> Encoders, double? Percent, long DownloadedBytes, long TotalBytes, string? Message,
-    string InstallFolder, bool Blocked, bool HasDownload, IReadOnlyList<string> Fallbacks, IReadOnlyList<string> Tried);
+    string InstallFolder, bool Blocked, bool HasDownload, IReadOnlyList<string> Fallbacks, IReadOnlyList<string> Tried,
+    IReadOnlyDictionary<TargetCodec, HardwareKind> Hardware);
 
 /// <summary>
 /// Finds the ffmpeg the Re-encode tab works with, and installs one when the user asks for it:
@@ -30,12 +34,16 @@ public sealed class FfmpegService(
     SettingsService settings, IHttpClientFactory httpFactory, EventBus events, ILogger<FfmpegService> logger)
 {
     private static readonly string[] KnownEncoders = ["libx265", "libx264", "libsvtav1"];
+    private static readonly IReadOnlyDictionary<TargetCodec, HardwareKind> NoHardware = new Dictionary<TargetCodec, HardwareKind>();
     private static readonly string[] ToolNames = ["ffmpeg", "ffprobe"];
 
     private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly SemaphoreSlim _hardwareGate = new(1, 1);
     private readonly Lock _lock = new();
     private FfmpegTools? _tools;
     private string _toolsKey = "";
+    private string _hardwareKey = "";
+    private IReadOnlyDictionary<TargetCodec, HardwareKind> _hardware = NoHardware;
     private bool _looked;
     private string? _problem; // an ffmpeg was found but does not run
     private bool _blocked;    // … because the system refuses to start it
@@ -95,9 +103,15 @@ public sealed class FfmpegService(
                     if (version.ExitCode != 0 || probe.ExitCode != 0)
                         throw new InvalidOperationException(version.LastError.Length > 0 ? version.LastError : probe.LastError);
                     var encoders = await FfmpegRunner.RunAsync(location.Ffmpeg, ["-hide_banner", "-encoders"], timeout.Token);
+                    var encoderOutput = encoders.StdOut + Environment.NewLine + encoders.StdErr;
+                    var hardwareEncoders = HardwareEncoders.Compiled(encoderOutput);
                     _tools = new FfmpegTools(location.Ffmpeg, location.Ffprobe, location.Source,
                         FfmpegRunner.ParseVersion(version.StdOut),
-                        KnownEncoders.Where(e => encoders.StdOut.Contains($" {e} ", StringComparison.Ordinal)).ToList());
+                        KnownEncoders.Where(e => encoderOutput.Contains($" {e} ", StringComparison.Ordinal))
+                            .Concat(hardwareEncoders).ToList())
+                    {
+                        HardwareEncoders = hardwareEncoders,
+                    };
                     _problem = null;
                     _blocked = false;
                     break;
@@ -114,6 +128,53 @@ public sealed class FfmpegService(
         finally
         {
             _gate.Release();
+        }
+    }
+
+    public IReadOnlyDictionary<TargetCodec, HardwareKind> Hardware
+    {
+        get { lock (_lock) return _hardware; }
+    }
+
+    /// <summary>Probes compiled-in hardware encoders once for the current ffmpeg executable.</summary>
+    public async Task<IReadOnlyDictionary<TargetCodec, HardwareKind>> GetHardwareAsync(CancellationToken ct)
+    {
+        var tools = await GetAsync(ct);
+        if (tools is null)
+            return NoHardware;
+
+        await _hardwareGate.WaitAsync(ct);
+        try
+        {
+            if (_hardwareKey == tools.Ffmpeg)
+                return Hardware;
+
+            var working = await Task.WhenAll(tools.HardwareEncoders.Select(async encoder =>
+            {
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeout.CancelAfter(TimeSpan.FromSeconds(10));
+                try
+                {
+                    var result = await FfmpegRunner.RunAsync(tools.Ffmpeg, HardwareEncoders.ProbeArgs(encoder), timeout.Token);
+                    return result.ExitCode == 0 ? encoder : null;
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+                {
+                    logger.LogDebug(ex, "Hardware encoder probe failed for {Encoder}", encoder);
+                    return null;
+                }
+            }));
+            var detected = HardwareEncoders.Pick(working.OfType<string>());
+            lock (_lock)
+            {
+                _hardware = detected;
+                _hardwareKey = tools.Ffmpeg;
+            }
+            return detected;
+        }
+        finally
+        {
+            _hardwareGate.Release();
         }
     }
 
@@ -136,6 +197,16 @@ public sealed class FfmpegService(
         _gate.Wait();
         try { _tools = null; _looked = false; }
         finally { _gate.Release(); }
+        _hardwareGate.Wait();
+        try
+        {
+            lock (_lock)
+            {
+                _hardware = NoHardware;
+                _hardwareKey = "";
+            }
+        }
+        finally { _hardwareGate.Release(); }
     }
 
     /// <summary>Deletes the ffmpeg the app downloaded (one the system refuses to start is dead weight).</summary>
@@ -171,16 +242,17 @@ public sealed class FfmpegService(
         var fallbacks = FfmpegPackageManagers.Available(Os, SearchDirectories())
             .Select(a => a.Installer.Label + (a.Installer.Elevated ? " (your system asks you to confirm)" : ""))
             .ToList();
-        FfmpegStatus Make(string s, FfmpegTools? tools, double? percent, string? text, bool blocked = false) => new(
+        FfmpegStatus Make(string s, FfmpegTools? tools, double? percent, string? text, bool blocked = false,
+            IReadOnlyDictionary<TargetCodec, HardwareKind>? hardware = null) => new(
             s, Os, canDownload, tools?.Source, tools?.Version, tools?.Ffmpeg, tools?.Encoders ?? [], percent,
-            downloaded, total, text, AppDirectory, blocked, HasDownload, fallbacks, s == "error" ? tried : []);
+            downloaded, total, text, AppDirectory, blocked, HasDownload, fallbacks, s == "error" ? tried : [], hardware ?? NoHardware);
 
         if (state is "downloading" or "installing")
             return Make(state, null, total > 0 ? Math.Round(downloaded * 100.0 / total, 1) : null, message);
 
         var found = await GetAsync(ct);
         if (found is not null)
-            return Make("ready", found, null, null);
+            return Make("ready", found, null, null, hardware: await GetHardwareAsync(ct));
         if (state == "error")
             return Make("error", null, null, message, _blocked);
         return Make(_problem is null ? "missing" : "error", null, null, _problem, _blocked);

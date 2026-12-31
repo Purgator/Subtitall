@@ -2018,11 +2018,17 @@ const RE_CODECS = {
   av1: ["AV1", "libsvtav1", "smaller, slower, recent devices only"],
   h264: ["H.264", "libx264", "bigger files, plays everywhere"],
 };
-const RE_SPEEDS = { fast: "Fast", normal: "Normal", slow: "Slow (smaller files)" };
+const RE_HARDWARE = {
+  nvidia: ["NVIDIA NVENC", { hevc: "hevc_nvenc", av1: "av1_nvenc", h264: "h264_nvenc" }],
+  intel: ["Intel Quick Sync", { hevc: "hevc_qsv", av1: "av1_qsv", h264: "h264_qsv" }],
+  amd: ["AMD AMF", { hevc: "hevc_amf", av1: "av1_amf", h264: "h264_amf" }],
+  apple: ["Apple VideoToolbox", { hevc: "hevc_videotoolbox", h264: "h264_videotoolbox" }],
+};
+const RE_SPEEDS = { fastest: "Fastest", fast: "Fast", normal: "Normal", slow: "Slow (smaller files)" };
 const RE_HEIGHTS = { 0: "Keep the resolution", 2160: "At most 4K (2160p)", 1080: "At most 1080p", 720: "At most 720p", 480: "At most 480p" };
 
 function reSettings() {
-  return { ffmpegPath: "", codec: "hevc", quality: "balanced", speed: "normal", maxHeight: 0, ...(state.settings?.reencode || {}) };
+  return { ffmpegPath: "", codec: "hevc", quality: "balanced", speed: "normal", maxHeight: 0, encoder: "auto", hardwareDecoding: false, fullPower: false, ...(state.settings?.reencode || {}) };
 }
 
 function applyReencodeState(s) {
@@ -2116,7 +2122,9 @@ function trialFor(itemId) {
 function trialValid(trial) {
   if (!trial || trial.state === "failed") return false;
   const settings = reSettings();
-  return trial.codec === settings.codec && trial.speed === settings.speed && Number(trial.maxHeight) === Number(settings.maxHeight);
+  const hardware = settings.encoder === "auto" ? (state.reencode.ffmpeg?.hardware?.[settings.codec] || "none") : "none";
+  return trial.codec === settings.codec && trial.speed === settings.speed && Number(trial.maxHeight) === Number(settings.maxHeight)
+    && trial.encoder === settings.encoder && trial.hardware === hardware && trial.hardwareDecoding === settings.hardwareDecoding;
 }
 
 function selectedReencodeItems() {
@@ -2508,12 +2516,25 @@ function reGroupHtml(group) {
 function reOptionsHtml() {
   const s = reSettings();
   const f = state.reencode.ffmpeg;
+  const encoders = f.encoders || [];
+  const hardware = s.encoder === "auto" ? f.hardware?.[s.codec] : null;
+  const hardwareInfo = hardware ? RE_HARDWARE[hardware] : null;
+  const actualEncoder = hardwareInfo?.[1]?.[s.codec] || RE_CODECS[s.codec][1];
+  const formatAvailable = (codec) => {
+    const detected = s.encoder === "auto" ? f.hardware?.[codec] : null;
+    const hardwareEncoder = detected ? RE_HARDWARE[detected]?.[1]?.[codec] : null;
+    return encoders.includes(RE_CODECS[codec][1]) || (hardwareEncoder && encoders.includes(hardwareEncoder));
+  };
   const select = (id, current, entries) => `
     <select class="input" id="${id}">
       ${entries.map(([value, label, off]) => `<option value="${value}" ${String(current) === String(value) ? "selected" : ""} ${off ? "disabled" : ""}>${esc(label)}</option>`).join("")}
     </select>`;
   const where = { app: "installed by Subtitall", path: "from your system", custom: "from the folder you set" }[f.source] || "";
-  const missing = !f.encoders.includes(RE_CODECS[s.codec][1]);
+  const missing = !encoders.includes(actualEncoder);
+  const encoderChoices = [
+    ["auto", hardwareInfo ? `Auto — ${hardwareInfo[0]} detected` : "Auto — processor"],
+    ["software", "Processor only"],
+  ];
   return `
     <div class="actionbar re-options">
       <label>Quality ${select("re-quality", s.quality, Object.entries(RE_LEVELS).map(([k, v]) => [k, `${v[0]} — ${v[1]}`]))}</label>
@@ -2525,13 +2546,20 @@ function reOptionsHtml() {
     </div>
     ${state.reencode.showOptions ? `
       <div class="actionbar re-options">
-        <label>Format ${select("re-codec", s.codec, Object.entries(RE_CODECS).map(([k, v]) => [k, `${v[0]} — ${f.encoders.includes(v[1]) ? v[2] : "not in this ffmpeg"}`, !f.encoders.includes(v[1])]))}</label>
+        <label>Format ${select("re-codec", s.codec, Object.entries(RE_CODECS).map(([k, v]) => {
+          const detected = s.encoder === "auto" ? f.hardware?.[k] : null;
+          const label = encoders.includes(v[1]) ? v[2] : detected ? `${RE_HARDWARE[detected]?.[0]} detected` : "not in this ffmpeg";
+          return [k, `${v[0]} — ${label}`, !formatAvailable(k)];
+        }))}</label>
+        <label>Encoder ${select("re-encoder", s.encoder, encoderChoices)}</label>
         <label>Speed ${select("re-speed", s.speed, Object.entries(RE_SPEEDS))}</label>
         <label>Resolution ${select("re-height", s.maxHeight, Object.entries(RE_HEIGHTS).sort((a, b) => (a[0] == 0 ? -1 : b[0] == 0 ? 1 : b[0] - a[0])))}</label>
+        <label class="re-toggle"><input type="checkbox" id="re-hardware-decoding" ${s.hardwareDecoding ? "checked" : ""}> GPU decoding</label>
+        <label class="re-toggle"><input type="checkbox" id="re-full-power" ${s.fullPower ? "checked" : ""}> Full power</label>
         <span class="hint-text">Sound, subtitles and chapters are always copied untouched.</span>
       </div>` : ""}
     ${missing ? `
-      <div class="re-banner warn">This ffmpeg cannot encode ${RE_CODECS[s.codec][0]} (it was built without <code>${RE_CODECS[s.codec][1]}</code>). Pick another format in <i>More options</i>${f.canDownload && f.source !== "app" ? `, or <span class="linkish" data-re="ffmpeg-install">let Subtitall download a complete ffmpeg</span>` : ""}.</div>` : ""}`;
+      <div class="re-banner warn">This ffmpeg cannot encode ${RE_CODECS[s.codec][0]} (it was built without <code>${actualEncoder}</code>). Pick another format in <i>More options</i>${f.canDownload && f.source !== "app" ? `, or <span class="linkish" data-re="ffmpeg-install">let Subtitall download a complete ffmpeg</span>` : ""}.</div>` : ""}`;
 }
 
 function reSelectionBarHtml() {
@@ -2630,12 +2658,13 @@ function renderReencodeView(main) {
     if (el) el.onchange = async () => {
       await saveReencodeSettings({ [key]: convert(el.value) });
       // What is worth re-encoding depends on the options (a smaller resolution always is).
-      if (key !== "quality" && key !== "speed") { r.files = null; r.checks = {}; }
+      if (!["quality", "speed", "encoder", "hardwareDecoding", "fullPower"].includes(key)) { r.files = null; r.checks = {}; }
       render();
     };
   };
   change("#re-quality", "quality");
   change("#re-codec", "codec");
+  change("#re-encoder", "encoder");
   change("#re-speed", "speed");
   change("#re-height", "maxHeight", Number);
   main.querySelector("#re-more").onclick = () => { r.showOptions = !r.showOptions; render(); };
@@ -2643,6 +2672,12 @@ function renderReencodeView(main) {
     await saveReencodeSettings({ keepOriginal: e.target.checked });
     render();
   };
+  for (const [id, key] of [["#re-hardware-decoding", "hardwareDecoding"], ["#re-full-power", "fullPower"]])
+    if (main.querySelector(id))
+      main.querySelector(id).onchange = async (e) => {
+        await saveReencodeSettings({ [key]: e.target.checked });
+        render();
+      };
 
   main.onchange = (e) => {
     const id = e.target.dataset?.reCheck;
