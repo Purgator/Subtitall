@@ -182,10 +182,13 @@ function connectEvents() {
       renderUpdateStatus();
     } catch { /* backend not ready yet */ }
     // And for the encodes: one may have finished while the stream was down.
-    try {
-      await loadReencodeStatus();
-      if (state.view === "reencode") render(); else renderTopbar();
-    } catch { /* backend not ready yet */ }
+    // Skip on initial startup so ffmpeg detection/probing waits until Re-encode or Sync is opened.
+    if (state.reencode.ffmpeg !== null || state.view === "reencode" || state.view === "sync") {
+      try {
+        await loadReencodeStatus();
+        if (state.view === "reencode") render(); else renderTopbar();
+      } catch { /* backend not ready yet */ }
+    }
   };
   source.onmessage = (event) => {
     const { type, data } = JSON.parse(event.data);
@@ -374,7 +377,7 @@ function render() {
 }
 
 function renderTopbar() {
-  document.getElementById("top-version").textContent = `v${state.meta.version}`;
+  document.getElementById("top-version").textContent = state.meta.version ? `v${state.meta.version}` : "";
   renderUpdateStatus();
   const progress = document.getElementById("top-progress");
   const encoding = reencodeProgressText();
@@ -3427,23 +3430,13 @@ function setupNavigation() {
 (async function init() {
   setupNavigation();
   setupDragDrop();
+  render();
   try {
     await loadAll();
   } catch (err) {
     toast(`Failed to load: ${err.message}`, "err");
   }
-  connectEvents();
   render();
+  connectEvents();
   loadProviderStatus();
-  get("/api/update/status").then((update) => {
-    state.update = update;
-    renderTopbar();
-  }).catch(() => { /* backend will report status over the event stream */ });
-  loadReencodeStatus().then(() => {
-    if (state.view === "reencode" || state.view === "sync") render();
-    else renderTopbar();
-  }).catch((err) => {
-    state.reencode.statusError = err.message;
-    if (state.view === "reencode" || state.view === "sync") render();
-  });
 })();

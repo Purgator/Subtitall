@@ -64,9 +64,11 @@ static async Task OnElectronAppReady(IServiceProvider services)
     window.OnReadyToShow += () => window.Show();
     window.OnClosed += () => Electron.App.Quit();
 
-    // Auto-update via GitHub Releases (electron-updater), with its progress relayed to the
-    // UI. In unpackaged dev runs the updater no-ops by design, so this is safe to call.
-    await services.GetRequiredService<UpdateService>().CheckAsync();
+    // Delay auto-update check so it never competes with showing the first screen.
+    // In unpackaged dev runs the updater no-ops by design, so this is safe to call.
+    var updates = services.GetRequiredService<UpdateService>();
+    var stopping = services.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping;
+    _ = updates.CheckAfterDelayAsync(TimeSpan.FromSeconds(15), stopping);
 }
 
 public partial class Program;

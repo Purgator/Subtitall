@@ -73,4 +73,16 @@ public class UpdateServiceTests
         updates.CompleteCheck(check, "999.0.0");
         Assert.Equal("checking", updates.Status.State);
     }
+
+    [Fact]
+    public async Task A_delayed_check_cancelled_before_it_starts_leaves_status_idle()
+    {
+        var updates = Create();
+        using var cts = new CancellationTokenSource();
+        var task = updates.CheckAfterDelayAsync(TimeSpan.FromSeconds(30), cts.Token);
+        cts.Cancel();
+        await task;
+
+        Assert.Equal("idle", updates.Status.State);
+    }
 }

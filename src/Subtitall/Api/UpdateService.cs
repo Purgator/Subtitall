@@ -71,6 +71,20 @@ public sealed class UpdateService(EventBus events, ILogger<UpdateService> logger
         }
     }
 
+    /// <summary>Waits for <paramref name="delay"/> before checking for updates, unless cancelled first.</summary>
+    public async Task CheckAfterDelayAsync(TimeSpan delay, CancellationToken ct = default)
+    {
+        try
+        {
+            await Task.Delay(delay, ct);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        await CheckAsync();
+    }
+
     /// <summary>Asks GitHub Releases for a newer version; the outcome arrives through the events.</summary>
     public async Task CheckAsync()
     {
